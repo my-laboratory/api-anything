@@ -619,7 +619,7 @@ export type CallRecord = CallEntry & { at: string };
 export const KEEP_CALLS_DAYS = 30;
 const KEEP_CALLS_MS = KEEP_CALLS_DAYS * 24 * 60 * 60_000;
 /** what `loadCalls` returns unless asked for more: `status` reads a week */
-const WEEK_MS = 7 * 24 * 60 * 60_000;
+export const WEEK_MS = 7 * 24 * 60 * 60_000;
 // ~100 bytes a line: some 10,000 calls, a few an hour for 30 days or a few a minute for a week
 const MAX_CALLS_BYTES = 1_000_000;
 const callsFile = () => join(home(), "calls.jsonl");

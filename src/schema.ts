@@ -296,7 +296,7 @@ export function siteStatusSchema(): JsonSchema {
     {
       ok: bool,
       storage: anyObject,
-      sites: { type: "array", items: object({ site: str, cooling: anyObject, ops: objects }) },
+      sites: { type: "array", items: object({ site: str, cooling: anyObject, stability: str, ops: objects }) },
       problems: { type: "array", items: object({ site: str, op: str, problem: str, detail: str, next: str }) },
       error: str,
       next: str,

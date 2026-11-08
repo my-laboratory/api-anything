@@ -203,6 +203,14 @@ test("status assembles each op's health from a seeded home, and gives each probl
   assert.match(problem("degraded", "list")!.next, /api-anything login demo/);
   assert.equal(problem("failing", "list"), undefined);
 
+  // the trust level: get is stale and its last call drifted, feed and list are degraded;
+  // follow has only the ledger's writes: it was used, nothing is broken
+  assert.equal(op("get").stability, "fragile");
+  assert.equal(op("feed").stability, "fragile");
+  assert.equal(op("list").stability, "fragile");
+  assert.equal(op("follow").stability, "stable");
+  assert.equal(site.stability, "fragile", "the site carries the worst of its ops'");
+
   assert.deepEqual(op("follow").writes, { accepted: 1, mayHaveApplied: 1 });
   assert.match(problem("write", "follow")!.next, /check the site/);
   // the ledger's args never reach the view
@@ -215,12 +223,62 @@ test("status assembles each op's health from a seeded home, and gives each probl
   );
 });
 
-test("a site with nothing on record lists its ops with nothing to say, and no problems", () => {
+test("a site with nothing on record lists its ops as unverified, with no problems", () => {
   saveDemo("https://demo.example.com");
   const s = status("demo");
-  assert.deepEqual(s.sites[0]!.ops, [{ op: "feed" }, { op: "get" }, { op: "list" }, { op: "follow" }]);
+  const site = s.sites[0]!;
+  assert.deepEqual(
+    site.ops,
+    ["feed", "get", "list", "follow"].map((op) => ({ op, stability: "unverified" })),
+  );
+  assert.equal(site.stability, "unverified", "no op has any evidence on this machine yet");
   assert.deepEqual(s.problems, []);
   assert.deepEqual(status().sites, []);
+});
+
+test("the trust level from a week of heals, verifies and calls; the site carries the worst", () => {
+  saveDemo("https://demo.example.com");
+  const now = Date.now();
+  const log = (op: string, at: number) => appendCall({ site: "demo", op, class: "ok", tier: 1, ms: 4 }, at);
+  for (const n of ["feed", "get", "list"]) for (let i = 0; i < 6; i++) log(n, now - (i * DAY) / 2);
+  const st = () => status("demo", now).sites[0]!;
+  const level = (n: string) => st().ops.find((o) => o.op === n)!.stability;
+
+  assert.equal(level("feed"), "stable", "answered all week, nothing else on record");
+  assert.equal(st().stability, "stable");
+
+  appendHeal({ site: "demo", op: "get", strategy: "recapture", diff: "host moved" }, now - 2 * DAY);
+  assert.equal(level("get"), "healed", "one repair in the week, answering since");
+  assert.equal(st().stability, "healed", "the site carries the worst of its ops'");
+  appendHeal({ site: "demo", op: "get", strategy: "revert", diff: "taken back" }, now - DAY);
+  assert.equal(level("get"), "healed", "a revert takes a heal back: it adds no repair");
+
+  appendHeal({ site: "demo", op: "list", strategy: "rescan", diff: "query:v 1 -> 2" }, now - 3 * DAY);
+  appendHeal({ site: "demo", op: "list", strategy: "rescan", diff: "query:v 2 -> 3" }, now - DAY);
+  assert.equal(level("list"), "fragile", "two repairs in a week");
+  assert.equal(st().stability, "fragile");
+
+  const feed = loadSite("demo")!.site.operations.find((o) => o.name === "feed")!;
+  recordCases("demo", feed, [{ op: "feed", case: "example", expect: "result", outcome: "fail", got: "empty" }]);
+  assert.equal(level("feed"), "fragile", "its own check now fails, whatever its calls say");
+
+  const follow = loadSite("demo")!.site.operations.find((o) => o.name === "follow")!;
+  recordCases("demo", follow, [{ op: "follow", case: "example", expect: "result", outcome: "pass", got: "result" }]);
+  assert.equal(level("follow"), "stable", "a current pass stands as evidence of it");
+});
+
+test("the trust level: a held escalation is healed; past the week's window, unverified again", () => {
+  saveDemo("https://demo.example.com");
+  const now = Date.now();
+  rememberTier("demo", "get", 2);
+  for (let i = 0; i < 3; i++)
+    appendCall({ site: "demo", op: "get", class: "ok", tier: 2, ms: 50 }, now - (i + 1) * DAY);
+  appendCall({ site: "demo", op: "list", class: "ok", tier: 1, ms: 4 }, now - 10 * DAY);
+  const site = status("demo", now).sites[0]!;
+  const level = (n: string) => site.ops.find((o) => o.op === n)!.stability;
+  assert.equal(level("get"), "healed", "it runs above its own tier, and nothing in the week is broken in it");
+  assert.equal(level("list"), "unverified", "a call past the week's window is no evidence for it");
+  assert.equal(site.stability, "healed");
 });
 
 test("a verify that passed one case and could not test another is inconclusive, as verify itself says", () => {

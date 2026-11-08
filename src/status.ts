@@ -9,7 +9,17 @@ import { loadRecord, type Outcome, opHash } from "./checks.js";
 import { plaintextFiles, plaintextSessions, SealError, type Sealing, sealing } from "./seal.js";
 import { home } from "./session.js";
 import type { Operation } from "./spec.js";
-import { type CallRecord, coolList, loadCalls, loadHeals, loadSite, loadWrites, staleList, tierList } from "./store.js";
+import {
+  type CallRecord,
+  coolList,
+  loadCalls,
+  loadHeals,
+  loadSite,
+  loadWrites,
+  staleList,
+  tierList,
+  WEEK_MS,
+} from "./store.js";
 
 const DAY_MS = 24 * 60 * 60_000;
 /** fewer calls than this in a window say nothing about a trend */
@@ -27,6 +37,14 @@ export interface Window {
   medianMs: number;
 }
 
+/**
+ * The trust level a caller can give an op from this machine's records of the last week:
+ * unverified (no call, write or verify in them), stable, healed (a heal in the week, or still
+ * running above the op's own tier), fragile (broken as of now: stale, degraded, the last call
+ * failed, a current verify fails, or two heals in the week).
+ */
+export type Stability = "unverified" | "stable" | "healed" | "fragile";
+
 export interface OpStatus {
   op: string;
   stale?: { until: string; reason: string };
@@ -38,11 +56,14 @@ export interface OpStatus {
   writes?: Partial<Record<"accepted" | "applied" | "mayHaveApplied" | "notApplied" | "notSent", number>>;
   calls?: { "24h"?: Window; "7d": Window; last: { at: string; class: string; tier?: number } };
   degraded?: string;
+  stability?: Stability;
 }
 
 export interface SiteStatus {
   site: string;
   cooling?: { class: string; until: string; reason: string };
+  /** the worst of the ops' trust levels; every one unverified answers unverified */
+  stability?: Stability;
   ops: OpStatus[];
 }
 
@@ -107,6 +128,29 @@ function degradation(
     };
   return undefined;
 }
+
+/** The trust level from the op's week; the broken signals win, then the repaired ones. */
+export function stabilityOf(a: {
+  /** a call or a ledger write tried it in the last week */
+  exercised: boolean;
+  stale: boolean;
+  degraded: boolean;
+  /** its last call answered a failure the caller's args do not explain */
+  failed: boolean;
+  /** heals (not reverts) in the last week */
+  healed: number;
+  /** running escalated above its own minTier */
+  escalated: boolean;
+  /** a verify of the op as it is now */
+  verify?: Outcome;
+}): Stability {
+  if (a.stale || a.degraded || a.failed || a.verify === "fail" || a.healed >= 2) return "fragile";
+  if (a.healed >= 1 || a.escalated) return "healed";
+  if (!a.exercised && a.verify !== "pass") return "unverified";
+  return "stable";
+}
+
+const RANK: Record<Stability, number> = { fragile: 3, healed: 2, stable: 1, unverified: 0 };
 
 const sh = (v: unknown) => {
   const s = String(v);
@@ -180,6 +224,7 @@ function siteStatus(name: string, now: number, named: boolean): { status: SiteSt
   const problem = (p: Omit<Problem, "site">) => problems.push({ site: name, ...p });
 
   const status: SiteStatus = { site: name, ops: [] };
+  const levels = new Map<string, Stability>();
   const cool = coolList(now).find((c) => c.site === name);
   if (cool) {
     status.cooling = { class: cool.class, until: iso(cool.until), reason: cool.reason };
@@ -198,7 +243,12 @@ function siteStatus(name: string, now: number, named: boolean): { status: SiteSt
   const stale = new Map(staleList(now).flatMap((s) => (s.site === name ? [[s.op, s]] : [])));
   const tiers = new Map(tierList().flatMap((t) => (t.site === name ? [[t.op, t.tier]] : [])));
   const heals = new Map<string, { at: string; strategy: string }>();
-  for (const h of loadHeals(name)) heals.set(h.op, { at: h.at, strategy: h.strategy });
+  const healedInWeek: Record<string, number> = {};
+  for (const h of loadHeals(name)) {
+    heals.set(h.op, { at: h.at, strategy: h.strategy });
+    // a revert takes a heal back: only a repair that stayed counts
+    if (h.strategy !== "revert" && now - Date.parse(h.at) < WEEK_MS) healedInWeek[h.op] = (healedInWeek[h.op] ?? 0) + 1;
+  }
   let record: ReturnType<typeof loadRecord> = {};
   try {
     record = loadRecord(name);
@@ -268,10 +318,12 @@ function siteStatus(name: string, now: number, named: boolean): { status: SiteSt
       });
     const heal = heals.get(opName);
     if (heal) s.lastHeal = heal;
+    let verifyNow: Outcome | undefined;
     const rec = record[opName];
     if (rec?.results?.length) {
       const outcome = verdict(rec.results);
       const current = !!op && rec.hash === opHash(op);
+      if (current) verifyNow = outcome;
       s.lastVerify = { at: rec.at, outcome, current };
       if (current && outcome === "fail") {
         const failed = rec.results.find((r) => r.outcome === "fail")!;
@@ -295,19 +347,21 @@ function siteStatus(name: string, now: number, named: boolean): { status: SiteSt
         });
     }
     const mine = calls.get(opName) ?? [];
+    const day = mine.filter((c) => now - Date.parse(c.at) < DAY_MS);
+    const prior = mine.filter((c) => now - Date.parse(c.at) >= DAY_MS);
+    // a failure the caller's args explain says nothing about the op
+    const failed = mine.length > 0 && !["ok", "input", "refused", "duplicate"].includes(mine.at(-1)!.class);
+    const dayW = windowOf(day);
+    const priorW = windowOf(prior);
+    const deg = degradation(dayW, priorW);
     if (mine.length) {
-      const day = mine.filter((c) => now - Date.parse(c.at) < DAY_MS);
-      const prior = mine.filter((c) => now - Date.parse(c.at) >= DAY_MS);
       const last = mine.at(-1)!;
       s.calls = {
-        ...(day.length ? { "24h": windowOf(day)! } : {}),
+        ...(dayW ? { "24h": dayW } : {}),
         "7d": windowOf(mine)!,
         last: { at: last.at, class: last.class, ...(last.tier ? { tier: last.tier } : {}) },
       };
-      const deg = degradation(windowOf(day), windowOf(prior));
       if (deg) s.degraded = deg.why;
-      // a failure the caller's args explain says nothing about the op
-      const failed = !["ok", "input", "refused", "duplicate"].includes(last.class);
       if (deg?.tier && !(remembered !== undefined && op && remembered > op.minTier))
         problem({
           op: opName,
@@ -340,11 +394,23 @@ function siteStatus(name: string, now: number, named: boolean): { status: SiteSt
         });
       }
     }
-    // across all sites, an op whose only news is a passing verify is left out: bare `verify` touches every site
-    const { op: _o, lastVerify, ...news } = s;
+    s.stability = stabilityOf({
+      exercised: mine.length > 0 || !!writes.get(opName),
+      stale: !!mark,
+      degraded: !!deg,
+      failed,
+      healed: healedInWeek[opName] ?? 0,
+      escalated: remembered !== undefined && !!op && !write && remembered > op.minTier,
+      verify: verifyNow,
+    });
+    levels.set(opName, s.stability);
+    // across all sites, an op whose only news is a passing verify — or just its trust level — is
+    // left out: the site's level carries it, and bare `verify` touches every site
+    const { op: _o, lastVerify, stability: _stability, ...news } = s;
     if (named || Object.keys(news).length || (lastVerify && (lastVerify.outcome !== "pass" || !lastVerify.current)))
       status.ops.push(s);
   }
+  if (levels.size) status.stability = [...levels.values()].reduce((worst, l) => (RANK[l] > RANK[worst] ? l : worst));
   return { status, problems };
 }
 
