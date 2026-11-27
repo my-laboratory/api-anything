@@ -1,20 +1,10 @@
 /** Per-site cookie jar and session values under ~/.api-anything (0700 dirs, 0600 files, sealed by seal.ts). */
-import {
-  chmodSync,
-  closeSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { getDomain } from "tldts";
 import { siteOf } from "./domain.js";
+import { hold, LockBusy } from "./lock.js";
 import { readSealed, writeSealed } from "./seal.js";
 import { besideOrigins, credentialsOf, originsOf } from "./secrets.js";
 import type { StoredCookie } from "./types.js";
@@ -43,6 +33,12 @@ export interface Session {
    * one for it.
    */
   origins?: string[];
+  /**
+   * Filled trigger page URLs of this site's saved operations, recorded with each save and never
+   * dropped (`besideOrigins`), so subsequent session writes preserve trigger-page exemptions for
+   * stored settings.
+   */
+  pages?: string[];
   /** where the cookies came from: "<browser>:<profile>" (import), "window", or "file"; drives self-heal re-import */
   source?: string;
   /**
@@ -93,6 +89,14 @@ export function writePrivate(file: string, text: string): void {
   renameSync(tmp, file);
 }
 
+/**
+ * The error for a file that is not JSON. The parser's own message can quote the text it failed on,
+ * and a session file's text holds live values, so only the path is named.
+ */
+export function corruptFile(file: string): Error {
+  return new Error(`${file} is corrupt (not valid JSON); fix or delete it`);
+}
+
 export function readJson<T>(file: string, fallback: T): T {
   let text: string;
   try {
@@ -103,64 +107,30 @@ export function readJson<T>(file: string, fallback: T): T {
   }
   try {
     return JSON.parse(text) as T;
-  } catch (e) {
-    throw new Error(`${file} is corrupt (${(e as Error).message}); fix or delete it`);
+  } catch {
+    throw corruptFile(file);
   }
 }
 
-export const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-/** Lock files this process holds: a nested lock of the same file runs inside the outer one. */
-const holding = new Set<string>();
-
-function acquire(lock: string, waitMs: number): boolean {
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      closeSync(openSync(lock, "wx", 0o600));
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > 10_000) rmSync(lock, { force: true });
-      } catch {
-        /* released meanwhile */
-      }
-      if (Date.now() > deadline) return false;
-      pause(2);
-    }
-  }
-}
-
-function held<T>(lock: string, fn: () => T): T {
-  holding.add(lock);
-  try {
-    return fn();
-  } finally {
-    holding.delete(lock);
-    rmSync(lock, { force: true });
-  }
-}
+/** How long `withLock` waits: past a holder's save, which can wait 15 s on the key store. Tests shorten it. */
+export const lockWait = { ms: 30_000 };
 
 /**
- * Run fn holding an exclusive lock file next to `file`, so a read-modify-write in one process
- * never drops another process's update. A lock older than 10 s is a crashed holder's and is taken over.
- * Re-entrant within a process: fn may lock the same file again.
+ * Run fn holding the lock beside `file` (lock.ts), so a read-modify-write in one process never drops
+ * another process's update. Throws `LockBusy` without running fn when another process holds it for
+ * all of `waitMs`. Re-entrant within a process: fn may lock the same file again.
  */
-export function withLock<T>(file: string, fn: () => T): T {
+export function withLock<T>(file: string, fn: () => T, waitMs = lockWait.ms): T {
   ensureDir(dirname(file));
-  const lock = `${file}.lock`;
-  if (holding.has(lock)) return fn();
-  // ponytail: after 10 s of contention go ahead unlocked rather than hang a call
-  return acquire(lock, 10_000) ? held(lock, fn) : fn();
+  const r = hold(file, waitMs, fn);
+  if (!r) throw new LockBusy(file, waitMs);
+  return r.value;
 }
 
-/** `withLock` that gives up after `waitMs` instead of going ahead unlocked: undefined when it did not run. */
+/** `withLock` that answers undefined instead of throwing when fn did not run. */
 export function tryLock<T>(file: string, fn: () => T, waitMs = 1000): { value: T } | undefined {
   ensureDir(dirname(file));
-  const lock = `${file}.lock`;
-  if (holding.has(lock)) return { value: fn() };
-  return acquire(lock, waitMs) ? { value: held(lock, fn) } : undefined;
+  return hold(file, waitMs, fn);
 }
 
 export const CAPTURE_TTL_MS = 24 * 60 * 60_000;
@@ -206,6 +176,7 @@ export function loadSession(site: string): Session {
     ...(s.valueHosts && typeof s.valueHosts === "object" ? { valueHosts: s.valueHosts } : {}),
     ...(s.kinds ? { kinds: s.kinds } : {}),
     ...(Array.isArray(s.origins) ? { origins: s.origins } : {}),
+    ...(Array.isArray(s.pages) ? { pages: s.pages.filter((p): p is string => typeof p === "string") } : {}),
     ...(Array.isArray(s.guestCookies) ? { guestCookies: s.guestCookies } : {}),
     source: s.source,
     ...(Array.isArray(s.imports) ? { imports: s.imports.filter(isApproval) } : {}),
@@ -220,7 +191,12 @@ export function loadSession(site: string): Session {
  * -- before the write and after it, since either state can hold the relationship -- and a credential
  * is sticky. A setting whose own value this write replaces is left alone: the protected text is gone.
  */
-function recordProtection(site: string, s: Session, urls: (string | undefined)[]): Session {
+function recordProtection(
+  site: string,
+  s: Session,
+  urls: (string | undefined)[],
+  pages: readonly string[] = [],
+): Session {
   if (!s.kinds || !Object.values(s.kinds).includes("setting")) return s; // nothing is exempt: nothing to keep
   const kinds = { ...s.kinds };
   const stored = loadSession(site);
@@ -239,11 +215,12 @@ function recordProtection(site: string, s: Session, urls: (string | undefined)[]
   // The origins of an operation not saved yet relax only what this write stores: what the file held is
   // protected as it was, since a refused save would otherwise leave that protection taken apart.
   const own = s.origins ?? [];
-  for (const [held, origins] of [
-    [was, own],
-    [s, [...own, ...urls]],
+  const ownPages = s.pages ?? [];
+  for (const [held, origins, trigger] of [
+    [was, own, ownPages],
+    [s, [...own, ...urls], [...ownPages, ...pages]],
   ] as const)
-    for (const name of Object.keys(credentialsOf(besideOrigins(held, origins)).values))
+    for (const name of Object.keys(credentialsOf(besideOrigins(held, origins, trigger)).values))
       if (held.kinds?.[name] === "setting" && kinds[name] === "setting" && held.values[name] === s.values[name])
         kinds[name] = "credential";
   return { ...s, kinds };
@@ -255,8 +232,13 @@ function recordProtection(site: string, s: Session, urls: (string | undefined)[]
  * kinds the seal has already overruled, and save a spec this file's own kinds refuse. `urls`: those of
  * an operation being learned, whose origins count as the site's own for this write only.
  */
-export function saveSession(site: string, s: Session, urls: (string | undefined)[] = []): Session {
-  const recorded = recordProtection(site, s, urls);
+export function saveSession(
+  site: string,
+  s: Session,
+  urls: (string | undefined)[] = [],
+  pages: readonly string[] = [],
+): Session {
+  const recorded = recordProtection(site, s, urls, pages);
   writeSealed(
     sessionFile(site),
     JSON.stringify({ ...recorded, updatedAt: new Date().toISOString() }, null, 1),
@@ -279,7 +261,7 @@ export function mergeCapture(
    * a learn's classification of `values`, and the URLs its operation sends to or opens; without one a
    * name whose value changed is unclassified again
    */
-  learned?: { settings: string[]; urls?: (string | undefined)[] },
+  learned?: { settings: string[]; urls?: (string | undefined)[]; pages?: readonly string[] },
   now = Date.now(),
 ): Session {
   const { values } = captured;
@@ -313,9 +295,10 @@ export function mergeCapture(
       ...(s.imports ? { imports: s.imports } : {}),
       ...(Object.keys(kinds).length ? { kinds } : {}),
       ...(s.origins ? { origins: s.origins } : {}),
+      ...(s.pages ? { pages: s.pages } : {}),
       ...(s.guestCookies ? { guestCookies: s.guestCookies } : {}),
     };
-    return saveSession(site, merged, learned?.urls);
+    return saveSession(site, merged, learned?.urls, learned?.pages);
   });
 }
 
@@ -346,12 +329,18 @@ export function placeholders(s: Session): Session {
   };
 }
 
-/** Record the origins of an operation just saved as the site's own (`Session.origins`). */
-export function recordOrigins(site: string, urls: (string | undefined)[]): void {
+/** Record the origins and filled trigger pages of an operation just saved (`Session.origins`, `Session.pages`). */
+export function recordOrigins(site: string, urls: (string | undefined)[], triggerPages: readonly string[] = []): void {
   withLock(sessionFile(site), () => {
     const s = loadSession(site);
     const origins = new Set([...(s.origins ?? []), ...originsOf(urls)]);
-    if (origins.size > (s.origins?.length ?? 0)) saveSession(site, { ...s, origins: [...origins] });
+    const pages = new Set([...(s.pages ?? []), ...triggerPages.filter((p) => /^https?:/i.test(p))]);
+    if (origins.size > (s.origins?.length ?? 0) || pages.size > (s.pages?.length ?? 0))
+      saveSession(site, {
+        ...s,
+        ...(origins.size ? { origins: [...origins] } : {}),
+        ...(pages.size ? { pages: [...pages] } : {}),
+      });
   });
 }
 
@@ -447,6 +436,25 @@ export function parseSetCookie(line: string, url: string, now = Date.now()): Sto
   return c;
 }
 
+/**
+ * Whether `c`, set by the answer of `setBy`, may not enter `jar` (RFC 6265bis 5.7): a plain-http answer
+ * sets no Secure cookie and no `__Secure-`/`__Host-` name, and never replaces, deletes or shadows a live
+ * Secure cookie of its name that the jar holds for a domain above or below its own. The path is not
+ * compared, so a longer one cannot be sent ahead of it. Loopback counts as secure, as in `cookiesFor`.
+ */
+export function insecureSet(jar: StoredCookie[], c: StoredCookie, setBy: string, now = Date.now()): boolean {
+  const u = new URL(setBy);
+  const host = u.hostname.toLowerCase();
+  if (u.protocol === "https:" || host === "localhost" || host === "127.0.0.1") return false;
+  if (c.secure || /^__(secure|host)-/i.test(c.name)) return true;
+  const bare = (d: string) => d.replace(/^\./, "").toLowerCase();
+  const d = bare(c.domain);
+  return jar.some((x) => {
+    const e = bare(x.domain);
+    return x.secure && x.name === c.name && !expired(x, now) && (e === d || e.endsWith(`.${d}`) || d.endsWith(`.${e}`));
+  });
+}
+
 /** Parse a raw Cookie header ("a=1; b=\"x\"") into a name -> value map. */
 export function parseCookieHeader(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -486,9 +494,12 @@ export function signInCookies(
  * Cookies every visitor is given, signed in or not, that carry no account: analytics, consent, bot
  * management, CSRF tokens, and Google's signed-out preference cookies. Only positive evidence belongs
  * here: never a login cookie (Google's SID, HSID, SSID, APISID, SAPISID and __Secure-*PSID* stay out).
+ * Analytics scripts set many of these from page script, where a cookie-less probe never sees them
+ * (Google Ads, Hotjar, Segment, Clarity, HubSpot, Bing, Pinterest, TikTok, Stripe's fraud ids,
+ * Datadog RUM). HubSpot's are named one by one: its `__hsmem` is a member's sign-in.
  */
 export const ANONYMOUS_COOKIE =
-  /^(_ga|_ga_[\w-]+|_gid|_gat|_gat_[\w-]+|_fbp|CONSENT|SOCS|OptanonConsent|OptanonAlertBoxClosed|euconsent(-v\d+)?|__cf_bm|_cfuvid|cf_clearance|csrftoken|XSRF-TOKEN|_csrf|NID|AEC|1P_JAR|__Secure-ENID)$/;
+  /^(_ga|_ga_[\w-]+|_gid|_gat|_gat_[\w-]+|_fbp|CONSENT|SOCS|OptanonConsent|OptanonAlertBoxClosed|euconsent(-v\d+)?|__cf_bm|_cfuvid|cf_clearance|csrftoken|XSRF-TOKEN|_csrf|NID|AEC|1P_JAR|__Secure-ENID|_gcl_[\w-]+|_hj[\w-]+|ajs_anonymous_id|_clck|_clsk|__hstc|__hssc|__hssrc|hubspotutk|_uetsid|_uetvid|_pin_unauth|_ttp|_tt_enable_cookie|__stripe_mid|__stripe_sid|_dd_s)$/;
 
 /**
  * Whether a cookie of this name may carry the user's account. A name is anonymous only on positive

@@ -54,10 +54,9 @@ api-anything call youtube captions id=aqz-KE-bpKQ lang=de
 
 ### How `captions` works
 
-`captions` is a local op: it has no request, it runs a shell command on the caller's machine and
-its stdout is the answer. The command needs `yt-dlp` on the machine's PATH (no account, no
-cookies of the user's); author subtitles are preferred over auto-generated ones, `vtt` format.
-Without subtitles in the asked language the command exits non-zero and the call fails saying why.
+`captions` is a local op: no request, it runs `yt-dlp` on the caller's machine and its stdout
+is the answer (no account, no cookies; author subtitles over auto-generated, `vtt` format).
+No subtitles in the asked language, and the call fails saying why.
 
 ### How it works
 
@@ -66,21 +65,24 @@ with `--embedded`, not the innertube API. `sp=EgIQAQ==` is the page's own "Type:
 without it the first section mixes in shelves, channels and "lockup" cards, which `pick` turned
 into `{}` items. Once the jar holds `VISITOR_INFO1_LIVE`, YouTube serves in-feed ads and splits
 the results into several sections; the extract path `contents[*]` joins the videos of every
-section and `pick` drops the ad and shelf items. The innertube search POST
-(`/youtubei/v1/search`) sends a gzip-compressed body; the op keeps to the document, which needs
-no client context.
+section and `pick` drops the ad and shelf items. The op keeps to the document, with no client
+context: it does not use the gzip innertube search POST.
+Some visitor cookies (seen 2026-11-19 with `__Secure-ROLLOUT_TOKEN` and `VISITOR_INFO1_LIVE`, BR IP)
+get the filtered results as `lockupViewModel` cards instead of `videoRenderer`, with no other change
+to the page. `pick` names each field twice, once per layout, and keeps the path that holds a value.
+In the lockup layout the channel is in an avatar stack or plain text, and `views` is the accessibility
+label (`"443 views"`).
 Video details come from `ytInitialPlayerResponse` on `GET /watch?v=...`. The channel operations
 read `ytInitialData` on `GET /@handle/videos`; uploads are the first page of lockup cards.
-The first plain HTTP request sometimes reported oversized headers; the CLI retried without
-browser identity headers and returned successfully at tier 1.
+The first plain HTTP request sometimes needs a retry without browser identity headers.
 
 ### Known limits
 
-The captured timedtext requests returned empty bodies, so no transcript operation was added.
-Re-probed 2026-11-04 (issue #105): the watch page's caption tracks carry `exp=xpe` and answer
-empty without the web player's proof-of-origin token. Only the Android app's player request
-returns tracks that answer plain HTTP, and the shared rules refuse what that op would need. See
-`docs/research/youtube-captions.md` for the evidence and the tier-3 route still to try.
+The captured timedtext requests answered empty, so no transcript operation came from them: the
+watch page's caption tracks answer empty without the web player's proof-of-origin token (issue
+#105). See `docs/research/youtube-captions.md` for the evidence and the 2026-11-05 tier-3
+trial (the trigger works; the answer was empty there): an op still awaits a network whose
+player answers.
 The watch page exposed one comment in JSON-LD, not a top-comment list with reply counts, so no
 comments operation was added.
 A live stream's search view count is in another field. Some channel upload cards omit view and

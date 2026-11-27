@@ -13,8 +13,9 @@ import { badAddress } from "./vet.js";
 /**
  * `enabled`: off with `mcp --no-learn`; set before createServer runs. `publicOnly`: a trigger must be
  * an https page on a public host, since page text can steer an agent into loading any address in the
- * user's browser; tests that learn from the localhost fixture turn it off. The CLI's `learn` takes any
- * address: the user typed it.
+ * user's browser, and so must every request learned from the page and every address the saved op is
+ * later sent to (`LearnSiteOptions.publicOnly`); tests that learn from the localhost fixture turn it
+ * off. The CLI's `learn` takes any address: the user typed it.
  */
 export const learnTool = { enabled: true, publicOnly: true };
 
@@ -65,7 +66,9 @@ export function registerLearn(
           ),
         embedded: z.string().optional().describe("a regex for JSON inside the page; group 1 marks where it starts"),
         captures: z
-          .tuple([z.string(), z.string()])
+          .array(z.string())
+          .min(2)
+          .max(2)
           .optional()
           .describe("an earlier result's captures: learn again from them, with no browser"),
         fresh: z
@@ -88,8 +91,14 @@ export function registerLearn(
       outputSchema: outputSchema(learnSiteSchema()),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    (input: LearnSiteInput) =>
-      o.asJob(`learn ${JSON.stringify(input)}`, LEARN_NOTE, async () => {
+    ({ captures, ...rest }) => {
+      const input: LearnSiteInput = {
+        ...rest,
+        ...(captures && captures[0] !== undefined && captures[1] !== undefined
+          ? { captures: [captures[0], captures[1]] }
+          : {}),
+      };
+      return o.asJob(`learn ${JSON.stringify(input)}`, LEARN_NOTE, async () => {
         let r: LearnSiteResult;
         // a write is refused by learnSite whatever its trigger
         // a goto step loads an address too
@@ -114,6 +123,8 @@ export function registerLearn(
           try {
             const caps = server.server.getClientCapabilities();
             r = await learnSite(input, {
+              // what is learned, replayed and saved is held to the rule the trigger is held to
+              publicOnly: learnTool.publicOnly,
               consent: caps?.elicitation
                 ? async (message) => {
                     const a = await server.server.elicitInput({
@@ -149,6 +160,7 @@ export function registerLearn(
           },
           !r.ok,
         );
-      }),
+      });
+    },
   );
 }

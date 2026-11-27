@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fillTemplate, getAt, parseJson, setAt, walk } from "../src/codec.js";
-import type { Request } from "../src/spec.js";
+import { buildRequest } from "../src/http.js";
+import { OperationSchema, type Request } from "../src/spec.js";
 
 const get = (url: string, headers: Record<string, string> = {}): Request => ({ method: "GET", url, headers });
 
@@ -17,6 +18,40 @@ test("path segments: get decodes, set encodes only that segment", () => {
     "https://x.com/i/api/graphql/Gb-d6r0vxPOADdG62OEBpQ/UserByScreenName?x=1#frag",
     "input not mutated",
   );
+});
+
+test("path segments: a dot segment is refused", () => {
+  const r = get("https://a.com/api/projects/p1/tokens/t1");
+  for (const v of ["..", "."])
+    assert.throws(() => setAt(r, ["path:4"], v), /path segment 4 cannot be "\.\.?": a URL reads it as another address/);
+  // what stays inside its segment is written as before, the empty value learning and paging blank a leaf with too
+  for (const [v, seg] of [
+    ["..a", "..a"],
+    ["...", "..."],
+    ["", ""],
+    ["a/../b", "a%2F..%2Fb"],
+    ["../x", "..%2Fx"],
+    ["%2e%2e", "%252e%252e"],
+  ] as const) {
+    const url = setAt(r, ["path:4"], v).url;
+    assert.equal(url, `https://a.com/api/projects/p1/tokens/${seg}`);
+    assert.equal(new URL(url).pathname.split("/").length, 6, "still its own segment to a URL parser");
+  }
+});
+
+test("buildRequest: a path arg that is a dot segment is refused, so nothing is built to send", () => {
+  const op = OperationSchema.parse({
+    name: "deleteToken",
+    readOnly: false,
+    request: { method: "DELETE", url: "https://a.com/api/projects/p1/tokens/t1", headers: {} },
+    slots: [{ param: "id", at: ["path:4"] }],
+    trigger: { url: "https://a.com/projects/p1" },
+    params: [{ name: "id" }],
+  });
+  const session = { cookies: [], values: {} };
+  assert.equal(buildRequest(op, { id: "t2" }, session).url, "https://a.com/api/projects/p1/tokens/t2");
+  for (const id of ["..", "."])
+    assert.throws(() => buildRequest(op, { id }, session), /cannot be "\.\.?": a URL reads it as another address/);
 });
 
 test("query: raw pairs kept byte-identical, empty values preserved, missing key appended", () => {
@@ -42,6 +77,72 @@ test("RestLi parens and colons stay literal when the site left them literal", ()
   // and a site that percent-encoded parens keeps them encoded
   const enc = get("https://a.com/?v=%28a%29");
   assert.equal(setAt(enc, ["query:v"], "(b)").url, "https://a.com/?v=%28b%29");
+});
+
+test("a URN's encoded colons stay encoded inside Rest.li variables whose own colons are literal (#144)", () => {
+  const op = OperationSchema.parse({
+    name: "getJob",
+    readOnly: true,
+    request: {
+      method: "GET",
+      url: "https://www.linkedin.com/voyager/api/graphql?variables=(jobPosting:urn%3Ali%3Afsd_jobPosting%3A123,start:10,count:15)&queryId=q.1",
+      headers: {},
+    },
+    slots: [
+      { param: "id", at: ["query:variables"], template: "(jobPosting:urn:li:fsd_jobPosting:{id},start:10,count:15)" },
+    ],
+    trigger: { url: "https://www.linkedin.com/jobs" },
+    params: [{ name: "id" }],
+  });
+  assert.equal(
+    buildRequest(op, { id: "4087" }, { cookies: [], values: {} }).url,
+    "https://www.linkedin.com/voyager/api/graphql?variables=(jobPosting:urn%3Ali%3Afsd_jobPosting%3A4087,start:10,count:15)&queryId=q.1",
+  );
+  // a whole URN param inside List(...): the replaced text's own colons were encoded, so the new ones are
+  const list = get("https://a.com/g?variables=(companies:List(urn%3Ali%3Afsd_company%3A1),count:5)");
+  for (const [urn, raw] of [
+    ["urn:li:fsd_company:99", "urn%3Ali%3Afsd_company%3A99"],
+    ["urn:li:member:7", "urn%3Ali%3Amember%3A7"],
+  ])
+    assert.equal(
+      setAt(list, ["query:variables"], `(companies:List(${urn}),count:5)`).url,
+      `https://a.com/g?variables=(companies:List(${raw}),count:5)`,
+    );
+});
+
+test("query: a written value always decodes back to itself, and the bytes it shares with the capture are the capture's", () => {
+  const raw = "(a:urn%3Ax%3A1,b:List(%28c%29),q:hello+world,e:%E2%82%AC1)";
+  const r = get(`https://a.com/s?v=${raw}&z=1`);
+  assert.equal(setAt(r, ["query:v"], getAt(r, ["query:v"])).url, `https://a.com/s?v=${raw}&z=1`, "unchanged value");
+  for (const v of [
+    "(a:urn:x:2,b:List((c)),q:hello world,e:€1)",
+    "(a:urn:x:1,b:List((d)),q:hi there,e:€2)",
+    "x & y = 100% #1 +more",
+    "",
+    "€:€",
+  ]) {
+    const u = setAt(r, ["query:v"], v).url;
+    assert.equal(new URL(u).searchParams.get("v"), v, u);
+    assert.ok(u.endsWith("&z=1"), u);
+  }
+  assert.equal(
+    setAt(r, ["query:v"], "(a:urn:x:2,b:List((c)),q:hello world,e:€1)").url,
+    "https://a.com/s?v=(a:urn%3Ax%3A2,b:List(%28c%29),q:hello+world,e:%E2%82%AC1)&z=1",
+  );
+  // an empty or new value is judged by the whole query, but none of its bytes are copied in: no other pair's & or =
+  assert.equal(
+    setAt(get("https://a.com/s?q=&page=2&size=10"), ["query:q"], "q=&page=2&size=999").url,
+    "https://a.com/s?q=q%3D%26page%3D2%26size%3D999&page=2&size=10",
+  );
+  assert.equal(
+    setAt(get("https://a.com/s?page=2&size=10"), ["query:q"], "x&size=10").url,
+    "https://a.com/s?page=2&size=10&q=x%26size%3D10",
+  );
+  // a character that grows when upper-cased (ß) does not shift where an escape is looked for
+  assert.equal(setAt(get("https://a.com/%C3%9Fx%2Fy"), ["path:0"], "a/b").url, "https://a.com/a%2Fb");
+  assert.equal(setAt(get("https://a.com/ßx%2Fy"), ["path:0"], "a/b").url, "https://a.com/a%2Fb");
+  // a capture that does not decode still decides the characters by its own bytes, as before
+  assert.equal(setAt(get("https://a.com/s?v=%zz:a"), ["query:v"], "b:c").url, "https://a.com/s?v=b:c");
 });
 
 test("X-like variables JSON in the query: set one leaf, keep key order and other params", () => {
@@ -216,4 +317,19 @@ test("fillTemplate: doubled braces are literal, so a learned leaf's own {name} t
     'query{repo(name:"linux"){name}}',
   );
   assert.equal(fillTemplate("{{{name}}}", { name: "x" }), "{x}");
+});
+
+test("a body nested past the JSON reviver's stack fails in the body's terms, not the engine's", () => {
+  // the reviver runs once per value down the whole body, so ~5000 levels overflow the stack even
+  // though JSON.parse itself handles far more: a 10 KB body a site sends is enough
+  const deep = "[".repeat(20_000) + "]".repeat(20_000);
+  assert.throws(
+    () => parseJson(deep),
+    (error: Error) => {
+      assert.ok(!(error instanceof RangeError), "an engine stack overflow is not what a caller can act on");
+      assert.match(error.message, /the body nests too deeply to parse/);
+      return true;
+    },
+  );
+  assert.doesNotThrow(() => parseJson("[".repeat(1_000) + "]".repeat(1_000)), "a body that parses still parses");
 });

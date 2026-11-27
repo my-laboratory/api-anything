@@ -10,7 +10,7 @@ import { readdirSync, rmSync, statSync, utimesSync } from "node:fs";
 import { basename, join } from "node:path";
 import { canonical } from "./changes.js";
 import { asText } from "./codec.js";
-import { filledValues, requestArgs } from "./http.js";
+import { filledCookies, filledValues, requestArgs } from "./http.js";
 import { readSealed, writeSealed } from "./seal.js";
 import { cookiesFor, home, mayCarryAccount, readJson, type Session, withLock, writePrivate } from "./session.js";
 import type { Operation, Site } from "./spec.js";
@@ -68,17 +68,24 @@ function salt(): string {
 
 /**
  * Who the answer was for, without saying it: an HMAC under the local salt of the cookies the op's
- * request carries and the session values it fills, or `signed-out` when it carries none. A cookie
- * known to carry no account (`mayCarryAccount`: analytics, bot management, CSRF) is left out, since
- * several of them rotate on every answer and would make each call a new identity.
+ * request carries (in its Cookie header, or filled into it by a `cookie:` ref) and the session
+ * values it fills, or `signed-out` when it carries none. A cookie
+ * known by its name to carry no account (`ANONYMOUS_COOKIE`: analytics, bot management, CSRF) is left
+ * out, since several of them rotate on every answer and would make each call a new identity. A name a
+ * signed-out visit is given (`guestCookies`) stays in: a site may sign the user in under that cookie.
  */
 export function sessionPrint(op: Operation, session: Session, loginCookies?: string[]): string {
   let cookies: [string, string][] = [];
   try {
-    // a local op sends no request: its identity falls back to the whole jar (the catch below)
-    cookies = cookiesFor(session.cookies, op.request?.url ?? "")
-      .filter((c) => c.value && mayCarryAccount(c.name, loginCookies, session.guestCookies))
-      .map((c): [string, string] => [c.name, c.value])
+    // a local op sends no request: an op with one is an account's too by its filled cookies
+    const sent = op.request
+      ? cookiesFor(session.cookies, op.request.url).map((c): [string, string] => [c.name, c.value])
+      : [];
+    // a cookie: ref may put a cookie of another host of the site in a header or the body, where the
+    // Cookie header does not show it: that request is an account's too
+    const filled = filledCookies(op, session).filter(([n, v]) => !sent.some(([m, w]) => m === n && w === v));
+    cookies = [...sent, ...filled]
+      .filter(([name, value]) => value && mayCarryAccount(name, loginCookies))
       .sort(([a, x], [b, y]) => (a === b ? (x < y ? -1 : 1) : a < b ? -1 : 1));
   } catch {
     cookies = session.cookies.map((c): [string, string] => [c.name, c.value]).sort();
@@ -190,24 +197,33 @@ export function saveSnapshot(key: string, s: Snapshot, now = Date.now()): Saved 
 
 /**
  * Read the last answer and keep the next one under the file's lock, so concurrent calls compare in
- * turn. `saved`: whether `next` was kept (undefined when there was none to keep).
+ * turn. `saved`: whether `next` was kept (undefined when there was none to keep). Without the lock
+ * (busy, or a home that cannot be written) fn still compares with the last answer, and nothing is kept.
  */
 export function swapSnapshot<T>(
   key: string,
   fn: (prev: Snapshot | undefined) => { next?: Snapshot; out: T },
 ): { out: T; saved?: Saved } {
-  const run = () => {
-    const r = fn(loadSnapshot(key));
-    return { out: r.out, ...(r.next ? { saved: saveSnapshot(key, r.next) } : {}) };
-  };
+  let ran = false;
   try {
-    return withLock(fileOf(key), run);
-  } catch {
-    return run();
+    return withLock(fileOf(key), () => {
+      ran = true;
+      const r = fn(loadSnapshot(key));
+      return { out: r.out, ...(r.next ? { saved: saveSnapshot(key, r.next) } : {}) };
+    });
+  } catch (e) {
+    if (ran) throw e;
+    const r = fn(loadSnapshot(key));
+    const reason = `its lock could not be taken (${(e as Error).message.split("\n")[0]})`;
+    return { out: r.out, ...(r.next ? { saved: { kept: false, reason } } : {}) };
   }
 }
 
-/** Remove what nobody read or wrote for 30 days: old answers, and the temp and lock files of a crashed process. */
+/**
+ * Remove what nobody read or wrote for 30 days: old answers, and the temp and old-format lock files of
+ * a crashed process. A `.lk` lock is kept: its mtime never moves, and removing one a process holds or
+ * waits on would let another take a second lock on a new file (lock.ts). It is empty.
+ */
 export function prune(now = Date.now()): void {
   prunedAt = now;
   let names: string[];
@@ -217,6 +233,7 @@ export function prune(now = Date.now()): void {
     return;
   }
   for (const name of names) {
+    if (name.endsWith(".lk")) continue;
     const file = join(dir(), name);
     try {
       if (now - statSync(file).mtimeMs > KEEP_SNAPSHOT_MS) rmSync(file, { force: true });

@@ -7,23 +7,11 @@
  */
 import { spawnSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, scryptSync } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  linkSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  rmSync,
-  statSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, utimesSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { ensureDir, home, pause, pruneCaptures, readJson, tryLock, writePrivate } from "./session.js";
+import { hold, lockPath } from "./lock.js";
+import { corruptFile, ensureDir, home, pruneCaptures, readJson, tryLock, writePrivate } from "./session.js";
 
 /** The version marker inside a sealed file's envelope; a later format gets another number. */
 export const SEALED = "api-anything/1";
@@ -37,7 +25,7 @@ const SERVICE = "api-anything";
 const ACCOUNT = "data-key";
 const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const STORE_TIMEOUT_MS = 15_000;
-/** The key-creation lock outlives what its holder does under it: three store calls of up to 15 s each. */
+/** How long a key creator waits for another's: three store calls of up to 15 s each, and a prompt answered. */
 const KEY_LOCK_MS = 120_000;
 
 /**
@@ -52,8 +40,8 @@ export interface KeyStore {
   /** store a new key; may replace one another process stored meanwhile (creation is locked, and read back) */
   put(key: Buffer): void;
   /**
-   * The lock file (without `.lock`) that guards creating this store's key. A store shared by every
-   * home of the user (Keychain, Secret Service) locks per user; by default, per home.
+   * The file whose lock (`lockPath`) guards creating this store's key. A store shared by every home
+   * of the user (Keychain, Secret Service) locks per user; by default, per home.
    */
   readonly lock?: string;
 }
@@ -147,9 +135,22 @@ export const macosKeychain = (bin = "/usr/bin/security"): KeyStore => ({
   },
 });
 
-/** stderr of a Secret Service client when no keyring daemon serves the bus: no store here, not a failure */
-const NO_SECRET_SERVICE =
-  /org\.freedesktop\.secrets was not provided|ServiceUnknown|autolaunch D-Bus|Could not connect/i;
+/**
+ * stderr of a Secret Service client when no keyring daemon serves the bus, or when GLib finds no bus
+ * and cannot autolaunch one (no X11 `$DISPLAY`): no store here, as with no bus address at all
+ */
+const NO_SECRET_SERVICE = /org\.freedesktop\.secrets was not provided|ServiceUnknown|autolaunch D-Bus/i;
+/** stderr when the bus address names a socket that refuses the connection or is gone */
+const BUS_UNREACHABLE = /Could not connect/i;
+/**
+ * stderr of `secret-tool store` when the Secret Service has no collection to keep an item in (a keyring
+ * daemon on a headless machine that nobody set up): no store here. Unlike a locked or failing store,
+ * this never changes by retrying, and every save asked it again, a subprocess each time.
+ */
+// the collection itself, the last part of the path: a missing item inside one (`collection/login/42`) is a
+// failing store, not a missing one
+const NO_COLLECTION =
+  /Object does not exist at path [“"']?\/org\/freedesktop\/secrets\/collection\/[^/\s“”"']+[”"']?(?:\s|$)/i;
 
 /** The Secret Service through libsecret's `secret-tool`, when it is installed and a session bus answers. */
 export const secretTool = (): KeyStore => ({
@@ -166,6 +167,13 @@ export const secretTool = (): KeyStore => ({
     // a lookup that finds nothing exits 1 quietly; anything on stderr is a bus or keyring failure
     if (r.status === 1 && !r.stderr.trim()) return undefined;
     if (NO_SECRET_SERVICE.test(r.stderr)) throw new KeyUnavailable(`no Secret Service: ${r.stderr.trim()}`);
+    // A bus that is set but down (restarting, or a stale address) is not a machine without a store:
+    // fail the write rather than fall back to plaintext.
+    if (BUS_UNREACHABLE.test(r.stderr))
+      throw new SealError(
+        `the Secret Service could not be reached: ${r.stderr.trim()}`,
+        "start the D-Bus session bus and the keyring daemon (or fix DBUS_SESSION_BUS_ADDRESS), then retry; or set API_ANYTHING_KEY to a passphrase to seal with it instead (files already sealed with the secret-tool key still need that key); nothing was written",
+      );
     throw new Error(`secret-tool lookup: ${r.stderr.trim() || `exit ${r.status}`}`);
   },
   put(key) {
@@ -174,6 +182,8 @@ export const secretTool = (): KeyStore => ({
       ["store", "--label=api-anything data key", "service", SERVICE, "account", ACCOUNT],
       b64(key),
     );
+    if (r.status !== 0 && NO_COLLECTION.test(r.stderr))
+      throw new KeyUnavailable(`no Secret Service collection: ${r.stderr.trim()}`);
     if (r.status !== 0) throw new Error(`secret-tool store: ${r.stderr.trim() || `exit ${r.status}`}`);
   },
 });
@@ -219,6 +229,21 @@ let injected: KeyStore | null | undefined;
 const cache = new Map<string, DataKey | { none: string }>();
 let listener: ((why: string) => void) | undefined;
 let warned = false;
+
+/** The key stores this code defines; with the store in use, the only key names a message repeats. */
+const STORE_NAMES = new Set(["passphrase", ...[macosKeychain(), secretTool(), dpapi()].map((s) => s.name)]);
+
+/**
+ * The key store a sealed file or this home's marker names, when it is one this process knows. Any
+ * other name is text from the file, which a message never repeats (but which never stops it opening).
+ */
+function knownStore(name: unknown): string | undefined {
+  if (typeof name !== "string") return undefined;
+  const inUse = injected === undefined ? platformStore()?.name : injected?.name;
+  return STORE_NAMES.has(name) || name === inUse ? name : undefined;
+}
+
+const keyFrom = (store: string | undefined) => (store ? `the ${store} key` : "a key from an unrecognized key store");
 
 /** Tests: use this store (null: none), or the platform's again (undefined). Forgets every cached key. */
 export function setKeyStore(store: KeyStore | null | undefined): void {
@@ -297,66 +322,19 @@ function sealedKeys(): string[] {
   return keys;
 }
 
-/** A lock whose holder writes its pid: taken over only when that process is gone, or after `KEY_LOCK_MS`. */
-function staleLock(lock: string): string | undefined {
-  try {
-    const text = readFileSync(lock, "utf8");
-    const age = Date.now() - statSync(lock).mtimeMs;
-    if (age > KEY_LOCK_MS) return text;
-    const pid = Number(text);
-    if (!Number.isInteger(pid) || pid <= 0) return age > 2000 ? text : undefined; // being written
-    if (pid === process.pid) return undefined;
-    try {
-      process.kill(pid, 0);
-      return undefined;
-    } catch (e) {
-      return (e as NodeJS.ErrnoException).code === "ESRCH" ? text : undefined;
-    }
-  } catch {
-    return undefined; // released meanwhile
-  }
-}
-
 /**
- * Run fn holding the lock that guards creating a key. Unlike `withLock` it never expires under a
- * live holder (store subprocesses can outlast `withLock`'s 10 s) and never goes ahead unlocked.
+ * Run fn holding the lock that guards creating a key: `withLock`'s lock, with a longer wait, since
+ * its holder may wait on a keychain or Secret Service prompt.
  */
 export function keyLock<T>(file: string, fn: () => T, waitMs = KEY_LOCK_MS): T {
   ensureDir(dirname(file));
-  const lock = `${file}.lock`;
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    const stale = staleLock(lock);
-    if (stale !== undefined) {
-      // move it aside and check it is still the one judged stale, not a lock taken meanwhile
-      const aside = `${lock}.${process.pid}.stale`;
-      try {
-        renameSync(lock, aside);
-        if (readFileSync(aside, "utf8") !== stale) linkSync(aside, lock);
-      } catch {
-        // another waiter moved it first
-      }
-      rmSync(aside, { force: true });
-      continue;
-    }
-    if (Date.now() > deadline)
-      throw new SealError(
-        `another api-anything process has held ${lock} for over ${Math.round(waitMs / 1000)} s while making the key`,
-        `retry; if it repeats with no other api-anything running, delete ${lock}`,
-      );
-    pause(10);
-  }
-  try {
-    return fn();
-  } finally {
-    rmSync(lock, { force: true });
-  }
+  const r = hold(file, waitMs, fn);
+  if (!r)
+    throw new SealError(
+      `another api-anything process has held ${lockPath(file)} for over ${Math.round(waitMs / 1000)} s while making the key`,
+      "retry once the other api-anything process has finished making the key; nothing was written",
+    );
+  return r.value;
 }
 
 /** The passphrase's key: scrypt under this home's salt, made on first use, with the key id that tells a wrong passphrase. */
@@ -368,7 +346,7 @@ function passphraseKey(pass: string): DataKey {
     } catch (e) {
       kept = { salt: firstLine(e) };
     }
-    const reset = `run api-anything logout <site> for each site in ${join(home(), "sessions")}, delete the files in ${join(home(), "captures")} and ${join(home(), "snapshots")}, then log in again`;
+    const reset = `run api-anything logout <site> for each site in ${join(home(), "sessions")}, delete ${join(home(), "results.json")} and the files in ${join(home(), "captures")} and ${join(home(), "snapshots")}, then log in again`;
     if (kept !== undefined && (typeof kept?.salt !== "string" || typeof kept.kid !== "string"))
       throw new SealError(
         `${saltFile()} is damaged, so the passphrase's key cannot be made`,
@@ -453,12 +431,12 @@ function dataKey(sealedWith?: string): DataKey | undefined {
   const marker = readMarker();
   const keys = marker ? [] : sealedKeys();
   if (!marker && !keys.length) return undefined;
-  const source = sealedWith ?? marker?.key ?? keys[0]!;
+  const source = knownStore(sealedWith ?? marker?.key ?? keys[0]);
   throw new SealError(
-    `this home's credential files are sealed with the ${source} key, which is not available here (${got.none}); nothing is written unsealed`,
+    `this home's credential files are sealed with ${keyFrom(source)}, which is not available here (${got.none}); nothing is written unsealed`,
     source === "passphrase"
       ? "set API_ANYTHING_KEY to the passphrase they were sealed with"
-      : `run api-anything where the ${source} key store is available; or, to start over unsealed here, delete ${markerFile()} and the files in ${join(home(), "sessions")}, ${join(home(), "captures")} and ${join(home(), "snapshots")}, then log in again`,
+      : `run api-anything where ${source ? `the ${source} key store` : "the key store they were sealed with"} is available; or, to start over unsealed here, delete ${markerFile()}, ${join(home(), "results.json")} and the files in ${join(home(), "sessions")}, ${join(home(), "captures")} and ${join(home(), "snapshots")}, then log in again`,
   );
 }
 
@@ -514,7 +492,7 @@ function open(text: string, file: string, label: string, next: string): string {
   if (!env || typeof env !== "object") throw broken("its envelope is not an object");
   if (env.sealed !== SEALED || env.alg !== "A256GCM")
     throw new SealError(
-      `${file} failed its integrity check: its marker (${String(env.sealed)}, ${String(env.alg)}) is not one this version reads`,
+      `${file} failed its integrity check: its format marker is not one this version reads`,
       `upgrade api-anything if a newer version wrote it; otherwise ${next}`,
     );
   const iv = bytes(env.iv, 12);
@@ -523,18 +501,19 @@ function open(text: string, file: string, label: string, next: string): string {
   if (!iv || !tag || !data || typeof env.kid !== "string" || typeof env.key !== "string")
     throw broken("its iv, tag, data or key id is malformed");
   const k = dataKey(env.key);
+  const store = knownStore(env.key);
   if (!k)
     throw new SealError(
-      `${file} is sealed with the ${env.key} key, which is not available here`,
-      env.key === "passphrase" ? "set API_ANYTHING_KEY to the passphrase it was sealed with" : next,
+      `${file} is sealed with ${keyFrom(store)}, which is not available here`,
+      store === "passphrase" ? "set API_ANYTHING_KEY to the passphrase it was sealed with" : next,
     );
   if (k.kid !== env.kid)
     throw new SealError(
-      `${file} was sealed with another key (${env.key}) than the one in use (${k.source})`,
-      env.key === "passphrase"
+      `${file} was sealed with another key (${store ?? "an unrecognized key store"}) than the one in use (${k.source})`,
+      store === "passphrase"
         ? "set API_ANYTHING_KEY to the passphrase it was sealed with"
         : k.source === "passphrase"
-          ? `unset API_ANYTHING_KEY to read it with the ${env.key} key, or ${next}`
+          ? `unset API_ANYTHING_KEY to read it with ${keyFrom(store)}, or ${next}`
           : next,
     );
   try {
@@ -552,12 +531,12 @@ function plainValue<T>(text: string, file: string, next: string): T {
   let v: unknown;
   try {
     v = JSON.parse(text);
-  } catch (e) {
-    throw new Error(`${file} is corrupt (${(e as Error).message}); fix or delete it`);
+  } catch {
+    throw corruptFile(file);
   }
   if (v && typeof v === "object" && "sealed" in v)
     throw new SealError(
-      `${file} failed its integrity check: it carries a sealed marker (${String((v as Envelope).sealed)}) but is not a sealed file`,
+      `${file} failed its integrity check: it carries a sealed marker but is not a sealed file`,
       next,
     );
   return v as T;
@@ -579,8 +558,8 @@ export function readSealed<T>(file: string, fallback: T, label: string, next: st
   const inner = open(text, file, label, next);
   try {
     return JSON.parse(inner) as T;
-  } catch (e) {
-    throw new Error(`${file} is corrupt (${(e as Error).message}); fix or delete it`);
+  } catch {
+    throw corruptFile(file);
   }
 }
 

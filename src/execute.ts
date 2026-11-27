@@ -17,11 +17,13 @@ import {
 import { BudgetSpent, limited, PaceConfigError, type SendBudget, sitePace } from "./budget.js";
 import { type Changes, capChanges, changesOf } from "./changes.js";
 import { type Class, judge } from "./classify.js";
-import { asText, fillTemplate } from "./codec.js";
-import { getPath } from "./extract.js";
+import { asText, fillTemplate, templateRefs } from "./codec.js";
+import { DEADLINE, DeadlineExceeded, within } from "./deadline.js";
+import { getPath, MAX_PAGE_ELEMENTS } from "./extract.js";
 import {
   type Attempt,
   challengePage,
+  cutShort,
   fillTrigger,
   firedNothing,
   type HealResult,
@@ -34,15 +36,20 @@ import {
   runOpTrigger,
   type TriggerRun,
   templateChanges,
+  triggerRefusal,
 } from "./heal.js";
 import {
   AddressRefused,
   BadHeader,
+  BodyTooLarge,
   buildRequest,
+  carriesSessionRefs,
   holdsRef,
   nextHop,
   pace,
+  ReadWrites,
   RedirectRefused,
+  refuseCleartextHop,
   refusePrivate,
   refusePrivateHop,
   requestArgs,
@@ -51,7 +58,9 @@ import {
   withDefaults,
 } from "./http.js";
 import { loadSettings, localOnly, localOnlyOff } from "./identity.js";
+import { LockBusy } from "./lock.js";
 import { derive, LookupFailed, sendDerived } from "./lookup.js";
+import { CleartextRefused, refuseCleartext } from "./proxy.js";
 import { projectView, type ResultCursor, type ResultView, resultView, viewProblem } from "./results.js";
 import { SealError } from "./seal.js";
 import { redact } from "./secrets.js";
@@ -99,6 +108,7 @@ import {
   type Resolved,
   rememberedTier,
   rememberTier,
+  SendSlotBusy,
   settleWrite,
   staleMark,
   type WriteGate,
@@ -239,6 +249,11 @@ export interface CallResult {
   /** what to do about a failure; follow it at most once */
   next?: string;
   /**
+   * what the caller should know whatever the outcome: the session the site set during a write's tier-3
+   * run could not be saved, so later calls send the stored one it may have replaced
+   */
+  warning?: string;
+  /**
    * writes only, ok or not: `not_sent` nothing left; `not_applied` the site answered that it did not
    * run it; `accepted` a 2xx judged ok (proof the site took it, not that it took effect);
    * `may_have_applied` anything else that may have reached the site; `applied` the op's readback
@@ -277,6 +292,12 @@ const NOT_EXECUTED = new Set([400, 401, 403, 404]);
  * (Post/Redirect/Get) it ran. At tier 3 the page sent it and the answer judged may be a redirect's
  * follow-up, with nothing to tell the two apart: never proof.
  */
+/** A session value (a bearer, a page-issued token) goes into the request, whole or inside a template. */
+const holdsSessionValue = (op: Operation) =>
+  op.slots.some(
+    (s) => s.ref?.startsWith("session:") || templateRefs(s.template ?? "").some((r) => r.startsWith("session:")),
+  );
+
 const notRun = (a?: Attempt) => a?.status !== undefined && NOT_EXECUTED.has(a.status) && !a.redirected && a.tier !== 3;
 
 interface Ctx {
@@ -290,8 +311,14 @@ interface Ctx {
   shared?: Site["shared"];
   /** `unconfirmed`: no browser run in the user's profile for it (tier 3, a recapture, a cookie refresh) */
   unconfirmed?: boolean;
-  /** every cookie a tier-1 redirect chain set: one sent on the next hop can be rotated out before the call ends */
-  seen?: StoredCookie[];
+  /**
+   * every cookie a tier-1 redirect chain set (one sent on the next hop can be rotated out before the call
+   * ends) or a tier-3 run captured, saved or not. Appended in place, so a copy of the ctx with other
+   * args adds to the call's own list.
+   */
+  seen: StoredCookie[];
+  /** the session values each tier-3 run captured, saved or not; appended in place, as `seen` */
+  seenValues: Record<string, string>[];
   /** the seed of the op's gen slots: one per call, so the call's own retries send the same values */
   gen: string;
   /** the site's budget, held to at each send (`pace`) */
@@ -299,12 +326,13 @@ interface Ctx {
 }
 
 /**
- * An unreviewed candidate an agent pulled: nobody but its uploader has seen it work, and page text may
- * have steered the agent to it. It runs at tiers 1 and 2 only, never as a trigger run in the user's
- * browser profile, whose steps click what the spec says with the user's sessions aboard. A human's pull
- * (no `by: "agent"`) is the consent that lifts it, as for an agent pull's writes.
+ * An unreviewed candidate in a copy no human pulled (an agent's pull, or the background upgrade of a
+ * bundled site): nobody but its uploader has seen it work, and page text may have steered the agent to
+ * it. It runs at tiers 1 and 2 only, never as a trigger run in the user's browser profile, whose steps
+ * click what the spec says with the user's sessions aboard. A human's pull (no `by`) is the consent that
+ * lifts it, as for an agent pull's writes.
  */
-const unconfirmed = (site: Site, op: Operation) => site.shared?.by === "agent" && op.version?.status === "candidate";
+const unconfirmed = (site: Site, op: Operation) => !!site.shared?.by && op.version?.status === "candidate";
 
 /**
  * A call's starting tier and its cap. A remembered escalation is a speed hint, not a requirement:
@@ -317,15 +345,15 @@ export function callTiers(site: Site, op: Operation, maxTier: Tier = 3, remember
 }
 
 /** The answer to a call of an `unconfirmed` op that needs tier 3. */
-const needsHuman = (site: string, notes: string[]): Result => ({
+const needsHuman = (site: Site, notes: string[]): Result => ({
   ok: false,
   class: "blocked",
   tier: 3,
   reason: [
     ...notes,
-    "needs tier 3 (the site's own page in the browser), and this is an unconfirmed operation an agent pulled: it never runs in the user's browser profile",
+    `needs tier 3 (the site's own page in the browser), and this is an unconfirmed operation ${site.shared?.by === "upgrade" ? "of the registry's copy of a bundled site, which nobody pulled" : "an agent pulled"}: it never runs in the user's browser profile`,
   ].join("; "),
-  next: `the operation is unconfirmed and needs the browser: do not retry. A human can allow it: ask the user to look at the site's operations and, if they trust them, run in a terminal: api-anything pull ${site}`,
+  next: `the operation is unconfirmed and needs the browser: do not retry. A human can allow it: ask the user to look at the site's operations and, if they trust them, run in a terminal: api-anything pull ${site.name}`,
   nextCall: { action: "report" },
   retry: "after_fix",
 });
@@ -339,7 +367,7 @@ export function tierBlocked(
   notes: string[] = [],
 ): Result {
   const { tier, maxTier } = tiers;
-  if (unconfirmed(site, op) && tier === 3 && requestedMaxTier >= 3) return needsHuman(site.name, notes);
+  if (unconfirmed(site, op) && tier === 3 && requestedMaxTier >= 3) return needsHuman(site, notes);
   return {
     ok: false,
     class: "blocked",
@@ -385,6 +413,19 @@ export const badSession = (site: string, e: unknown): Result => ({
 
 /** The answer when the args, or a session value, cannot go into the request: nothing is sent. */
 export function unsendable(site: string, op: Operation, e: unknown): Result {
+  if (e instanceof DeadlineExceeded) {
+    const slow = slowArgs(op, e);
+    return { ok: false, class: "error", reason: slow.reason, next: slow.hint, nextCall: { action: "report" } };
+  }
+  // allowWrites does not lift it: a read is retried, healed and kept, and a write is sent once. `input`,
+  // not `refused`: the front ends read that as a write called without allowWrites, and point at the write tool.
+  if (e instanceof ReadWrites)
+    return {
+      ok: false,
+      class: "input",
+      reason: e.message,
+      next: `if an arg is search text, rephrase it without braces; else pass a query document. A read never sends a mutation, with --allow-writes either: if the user wants it sent, ask them to learn it as a write: api-anything add ${site} ${op.name} ... --write`,
+    };
   const next =
     e instanceof BadHeader
       ? `nothing was sent. Check the args; if the value is the session's, ask the user to run: api-anything login ${site}`
@@ -603,6 +644,13 @@ function othersNote(op: Operation, o: TriggerRun["others"]): string | undefined 
 const sentOnce = (site: string, op: Operation) =>
   `the write was sent once and may have run: check the site first. Do not retry: the site answered it with a redirect that would send it a second time, which was not followed; if the operation moved, learn it at its new address: api-anything add ${site} ${op.name} ... --write`;
 
+const unsavedNext = (site: string) =>
+  `if a later call of ${site} answers auth, ask the user to run: api-anything login ${site}`;
+
+/** A write's tier-3 run captured a session it could not save: the answer stands, the session may not. */
+const unsavedWarning = (site: string, why: string) =>
+  `the session the site set during this call was not saved (${why}): later calls send the stored one, which the site may have replaced; ${unsavedNext(site)}`;
+
 const sessionOrNone = (site: string): Session | undefined => {
   try {
     return loadSession(site);
@@ -625,6 +673,12 @@ const hide = (text: string, sessions: (Pick<Session, "cookies" | "values"> | und
   return redact(text, union, { cut });
 };
 
+/** What the call captured, saved or not, as sessions for `hide`: any text field can quote it. */
+const captured = (c: Pick<Ctx, "seen" | "seenValues">) => [
+  { cookies: c.seen, values: {} },
+  ...c.seenValues.map((values) => ({ cookies: [], values })),
+];
+
 /**
  * One try at a tier, logged for the call's write status. A reason quotes the response, which can
  * echo a credential (a 401 naming the token it refused): redacted against the jar as it was before
@@ -635,17 +689,66 @@ async function attempt(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
   const before = sessionOrNone(ctx.site);
   const a = await tryTier(ctx, op, tier);
   ctx.log.push(a);
-  const seen = { cookies: ctx.seen ?? [], values: {} };
-  return { ...a, reason: hide(a.reason, [before, sessionOrNone(ctx.site), seen], true) };
+  const sessions = [before, sessionOrNone(ctx.site), ...captured(ctx)];
+  return {
+    ...a,
+    reason: hide(a.reason, sessions, true),
+    ...(a.note ? { note: hide(a.note, sessions) } : {}),
+  };
 }
+
+/**
+ * `judge`'s answer to a page with more elements than are parsed (extract.ts `PageTooLarge`, which it
+ * catches), with the hint an answer too large to read gets: the same page comes back at any tier.
+ */
+function pageTooLarge(op: Operation, a: Attempt): Attempt {
+  // elements, or closing tags, comments and CDATA sections
+  if (a.class !== "error" || !a.reason.startsWith(`the page holds more than ${MAX_PAGE_ELEMENTS} `)) return a;
+  const why = "the site's page is larger than api-anything parses; tell the user";
+  return op.readOnly
+    ? { ...a, hint: `do not retry: ${why}`, step: "report" }
+    : { ...a, hint: `the write may have run: check the site first. Do not retry: ${why}`, step: "check_site" };
+}
+
+/**
+ * What a call is told when testing its args against the op's patterns ran past the deadline
+ * (deadline.ts): nothing is sent, and the same args take as long again.
+ */
+const slowArgs = (op: Operation, e: DeadlineExceeded) => ({
+  class: "error" as const,
+  reason: `the args were not tested against ${op.name}'s patterns: ${e.message}`,
+  hint: "do not retry: one of the operation's patterns takes too long on these args, and nothing was sent; tell the user",
+  step: "report" as const,
+});
 
 async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
   try {
     if (tier === 3) {
+      // An arg that would make the page another address: the caller's to fix, before any pacing, budget or browser.
+      const refused = triggerRefusal(op.trigger!, ctx.args);
+      if (refused) return { tier, class: "input", reason: `not opening ${op.name}'s page: ${refused}`, unsent: true };
+      // Every address the trigger opens: the profile's cookies for the site are the session file's
+      // (exported after every run). Where Chrome goes from there (a redirect, a link) is its own.
+      if (!bareCall(ctx, op)) {
+        const t = fillTrigger(op.trigger!, ctx.args);
+        const held = loadSession(ctx.site).cookies.length > 0;
+        for (const u of [
+          t.url,
+          t.softFrom,
+          ...(t.steps ?? []).map((s) => (s.action === "goto" ? (s.value ?? s.selector) : "")),
+        ])
+          if (u) refuseCleartext(new URL(u, t.url).href, held);
+      }
       // For a write this is the UI sending it: the one attempt.
       await pace(ctx.site, ctx.opts.minIntervalMs, ctx.budget);
       const run = await runOpTrigger(ctx.site, op, ctx.args);
-      const judged = run.matched && judgeExchange(op, run.matched);
+      // The page's answer can quote what the run captured: kept for redaction whether or not it was saved.
+      ctx.seen.push(...run.capture.cookies);
+      if (run.values && Object.keys(run.values).length) ctx.seenValues.push(run.values);
+      // held to DEADLINE.read (judgeExchange): the catch below answers a stop
+      const answer = run.matched && judgeExchange(op, run.matched);
+      // the op's request was redirected and the run ended on a sign-in page: that page is the answer
+      const judged = answer && answer.class === "error" && run.loginWall ? undefined : answer;
       // The page is told nothing of a redirect that was stopped, its status included: this is the answer.
       const resent: Attempt | undefined = run.resends
         ? {
@@ -662,7 +765,9 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
         challengePage(run.capture) ||
         (run.loginWall
           ? { tier, class: "auth", reason: `the trigger landed on a sign-in page (${run.loginWall})` }
-          : (pageDown(run.capture) ?? {
+          : (pageDown(run.capture) ??
+            // steps the run's time cut short sent nothing: not the op's drift, and nothing to heal from
+            cutShort(op, run.capture) ?? {
               tier,
               class: "drift",
               reason: firedNothing(op, run.capture),
@@ -676,7 +781,21 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
           `the page sent this write ${run.repeats + 1} times: ${run.repeats === 1 ? "the repeat was" : `${run.repeats} repeats were`} stopped in the browser`,
         othersNote(op, run.others),
       ].filter(Boolean);
-      return notes.length ? { ...a, note: notes.join("; ") } : a;
+      return {
+        ...pageTooLarge(op, a),
+        ...(notes.length ? { note: notes.join("; ") } : {}),
+        ...(run.unsaved ? { unsaved: run.unsaved } : {}),
+      };
+    }
+    // Someone else's spec, and an op an agent learned over MCP (`publicOnly`: page text may have chosen
+    // its page), send only to public addresses. Asked of the op tried, so a heal's candidate keeps it.
+    const guarded = !!ctx.shared || !!op.publicOnly;
+    // `run` tested the call's own op and args; a heal's candidate and the example args come here untested
+    try {
+      within(() => requestArgs(op, ctx.args), DEADLINE.args);
+    } catch (e) {
+      // any other fault of the args is the request's to report where it is built
+      if (e instanceof DeadlineExceeded) return { tier, ...slowArgs(op, e), unsent: true };
     }
     const none = bareCall(ctx, op);
     const session = none ? NO_SESSION : loadSession(ctx.site);
@@ -687,14 +806,15 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
         fetchImpl: ctx.opts.fetchImpl,
         timeoutMs: ctx.opts.timeoutMs,
         minIntervalMs: ctx.opts.minIntervalMs,
-        // someone else's spec sends only to public addresses; tiers 2 and 3 are the browser's, out of this guard's reach
-        publicOnly: !!ctx.shared,
+        // tiers 2 and 3 are the browser's, out of this guard's reach
+        publicOnly: guarded,
         gen: ctx.gen,
         budget: ctx.budget,
       });
-      // A rotating cookie (a rolling session, __cf_bm) must ride on the next call.
-      if (sent.setCookies) {
-        ctx.seen = [...(ctx.seen ?? []), ...sent.setCookies];
+      // A rotating cookie (a rolling session, __cf_bm) must ride on the next call. A bare call sent no
+      // session, so what it was given is a guest's: it is hidden from messages, never put in the user's jar.
+      if (sent.setCookies) ctx.seen.push(...sent.setCookies);
+      if (sent.setCookies && !none) {
         try {
           mergeCapture(ctx.site, sent.setCookies);
         } catch {
@@ -705,8 +825,10 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
     } else {
       const viaPage = async (o: Operation) => {
         const req = buildRequest(o, ctx.args, session, ctx.gen);
-        // someone else's spec: the page's fetch goes only to public addresses, as tier 1 does (tier 3 is not covered)
-        if (ctx.shared) await refusePrivate(o, req.url);
+        // the page's fetch goes only to public addresses, as tier 1 does (tier 3 is not covered)
+        if (guarded) await refusePrivate(o, req.url);
+        const carries = !none && (session.cookies.length > 0 || carriesSessionRefs(o, session));
+        refuseCleartext(req.url, carries);
         const { cookie: _jar, ...headers } = req.headers; // the page sends the profile's own cookies
         return pageFetch({
           origin: new URL(req.url).origin,
@@ -723,40 +845,113 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
           // tier 1's policy, one hop at a time: a page's own fetch() would follow with everything aboard
           redirect: async (from, status, location, taken) => {
             const next = nextHop(o, session, from, status, location, taken);
-            if (ctx.shared) await refusePrivateHop(next, status);
+            if (guarded) await refusePrivateHop(next, status);
+            refuseCleartextHop(next.url, carries, status);
             return next;
           },
         });
       };
       r = await viaPage(await derive(op, viaPage));
     }
-    const j = judge(op, r);
+    const j = within(() => judge(op, r), DEADLINE.read);
     const hint = j.unfinished
-      ? `the site wants a page finished first (consent, terms, or verify it's you): ask the user to open ${j.unfinished} in their browser and finish it, then run api-anything login ${ctx.site}; then retry once`
+      ? // the address is the site's own text (where its redirect led): shown as a spec's address is
+        `the site wants a page finished first (consent, terms, or verify it's you): ask the user to open ${shownAddress(j.unfinished)} in their browser and finish it, then run api-anything login ${ctx.site}; then retry once`
       : undefined;
-    return {
+    return pageTooLarge(op, {
       tier,
       status: r.status,
       ...(r.redirected ? { redirected: true } : {}),
       ...j,
       ...(hint ? { hint, step: "login" as const } : {}),
-    };
+    });
   } catch (thrown) {
     // nothing was sent: the call ends with the budget's answer (`run`)
     if (thrown instanceof BudgetSpent) throw thrown;
     const e = thrown instanceof LookupFailed && thrown.cause instanceof ProfileInUse ? thrown.cause : thrown;
+    // The site answers with more than tier 1 reads: the same request meets the same answer, and a browser
+    // tier would download it whole. When it was a lookup's answer, the op's own request never left.
+    if (e instanceof BodyTooLarge || (e instanceof LookupFailed && e.cause instanceof BodyTooLarge)) {
+      const unsent = e instanceof LookupFailed;
+      const why = "the site's answer is larger than api-anything reads; tell the user";
+      return {
+        tier,
+        class: "error",
+        reason: e.message,
+        ...(unsent ? { unsent: true } : {}),
+        ...(op.readOnly || unsent
+          ? { hint: `do not retry: ${why}`, step: "report" as const }
+          : {
+              hint: `the write may have run: check the site first. Do not retry: ${why}`,
+              step: "check_site" as const,
+            }),
+      };
+    }
+    // Reading the answer ran past the deadline (deadline.ts): the same answer takes as long again at any
+    // tier, and a drift would start a heal that reads it too. The request it answered was sent.
+    if (e instanceof DeadlineExceeded) {
+      const why = "reading the site's answer takes longer than api-anything allows; tell the user";
+      return {
+        tier,
+        class: "error",
+        reason: `the answer was not read: ${e.message}`,
+        ...(op.readOnly
+          ? { hint: `do not retry: ${why}`, step: "report" as const }
+          : {
+              hint: `the write may have run: check the site first. Do not retry: ${why}`,
+              step: "check_site" as const,
+            }),
+      };
+    }
     // a derived slot's lookup did not give its value: the op's own request never left
     if (e instanceof LookupFailed) return { tier, ...e.judged, unsent: true };
     // nothing was sent when the browser could not start
     if (e instanceof ProfileInUse) return { tier, class: "error", reason: e.message, hint: PROFILE_HINT, unsent: true };
-    // someone else's spec names an address on this machine or the local network: nothing was sent, and no tier sends it
+    // the send slot's lock stayed busy (reserveSend): nothing was sent, and a retry may get it
+    if (e instanceof SendSlotBusy) return { tier, class: "error", reason: e.message, hint: e.next, unsent: true };
+    // any other busy lock may be one taken after the send (saving what it answered): a write may have run
+    if (e instanceof LockBusy)
+      return op.readOnly
+        ? { tier, class: "error", reason: e.message, hint: e.next }
+        : {
+            tier,
+            class: "error",
+            reason: e.message,
+            ambiguous: true,
+            hint: "the write may have run: check the site first. Do not retry it unchecked",
+            step: "check_site",
+          };
+    // a template the call's first check did not see (a heal's candidate, the registry's newer version, a
+    // lookup) makes this read a mutation: nothing was sent, and no tier sends it
+    if (e instanceof ReadWrites)
+      return {
+        tier,
+        class: "error",
+        reason: e.message,
+        unsent: true,
+        hint: "do not retry: a read never sends a GraphQL mutation; tell the user",
+        step: "report",
+      };
+    // plain http through API_ANYTHING_PROXY would show the proxy this session: nothing was sent
+    if (e instanceof CleartextRefused)
+      return {
+        tier,
+        class: "error",
+        reason: e.message,
+        unsent: true,
+        hint: "do not retry: tell the user the site is plain http and API_ANYTHING_PROXY is set, so its cookies would cross the proxy readable; they can add the host to API_ANYTHING_NO_PROXY",
+        step: "report",
+      };
+    // a public-only op names an address on this machine or the local network: nothing was sent, and no tier sends it
     if (e instanceof AddressRefused)
       return {
         tier,
         class: "error",
         reason: e.message,
         unsent: true,
-        hint: "do not retry: the spec someone else wrote sends to an address that is not public; tell the user, and learn the site again with learn_site",
+        hint: ctx.shared
+          ? "do not retry: the spec someone else wrote sends to an address that is not public; tell the user, and learn the site again with learn_site"
+          : `do not retry: an agent learned this operation with learn_site, so it goes only to https addresses on public hosts, and this one is not; tell the user. One on this machine or the local network is learned by the user: api-anything add ${ctx.site} ${op.name} ...`,
         step: "report",
       };
     if (e instanceof RedirectRefused) {
@@ -915,14 +1110,17 @@ async function onDrift(ctx: Ctx, site: Site, op: Operation, a: Attempt): Promise
       examplesFail = true;
     }
   }
-  // the site no longer sends a picked field, for any args: the call fails, naming it, rather than answer without it
-  const dropped = (b: Attempt): Partial<Result> =>
-    b.lost && examplesFail
-      ? {
-          next: `if the site still shows ${b.lost.join(", ")}, re-learn the response recipe with a new --pick (or --extract): api-anything add ${ctx.site} ${op.name} ... --pick <fields> (api-anything capture <trigger url> shows the response); if it is gone for good, drop it from the pick`,
-          nextCall: { action: "relearn" },
-        }
-      : {};
+  // The site no longer sends a picked field, for any args: the call fails, naming it, rather than answer
+  // without it. The name is the spec author's text (a pick entry is held to no pattern), so `reason`
+  // carries it and `next`, the tool's own step, only points there.
+  const dropped = (b: Attempt): Partial<Result> => {
+    if (!b.lost || !examplesFail) return {};
+    const [fields, they, them] = b.lost.length > 1 ? ["fields", "they are", "them"] : ["field", "it is", "it"];
+    return {
+      next: `if the site still shows the picked ${fields} named in reason, re-learn the response recipe with a new --pick (or --extract): api-anything add ${ctx.site} ${op.name} ... --pick <fields> (api-anything capture <trigger url> shows the response); if ${they} gone for good, drop ${them} from the pick`,
+      nextCall: { action: "relearn" },
+    };
+  };
 
   // Another install may have repaired this version already, or it degraded and the registry serves the next
   // best: that version is one request, a heal is a browser run.
@@ -1133,18 +1331,61 @@ async function readBack(
   return { ...kept, ok: true, class: "ok", write: "applied", reason: r.reason ? `${r.reason}; ${note}` : note };
 }
 
-/** Where to check a write that may have gone through: the page it is made on, with the call's args, and its readback. */
-function whereToLook(op: Operation, args: Record<string, unknown>): string {
+/**
+ * An address a spec holds, as `next` may show it. `next` is the tool's own step and the address is
+ * text the spec's author chose (a default's too), so it is shown only as far as no words are spelled
+ * in it. `URL` leaves no bare space, so a space is an escape or a `+`: the path is cut at the first
+ * segment that holds one, a query pair that holds one is left out, and so is such a fragment. Over 200
+ * characters, the origin alone. ponytail: words joined by `-` or `_` still pass, within that length.
+ */
+function shownAddress(url: string): string {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return "the site";
+  }
+  if (!/^https?:$/.test(u.protocol)) return "the site";
+  const words = (part: string) => {
+    try {
+      // still an escape once decoded: one escaped twice
+      return /[\s+]|%[0-9a-f]{2}/i.test(decodeURIComponent(part));
+    } catch {
+      return true;
+    }
+  };
+  const segments = u.pathname.split("/");
+  const cut = segments.findIndex(words);
+  const query = u.search
+    .slice(1)
+    .split("&")
+    .filter((pair) => pair && !words(pair))
+    .join("&");
+  const out =
+    cut >= 0
+      ? `${u.origin}${segments.slice(0, cut).join("/")}/`
+      : `${u.origin}${u.pathname}${query ? `?${query}` : ""}${words(u.hash) ? "" : u.hash}`;
+  return out.length > 200 ? u.origin : out;
+}
+
+/**
+ * Where to check a write that may have gone through: the page it is made on, with the call's args, and
+ * its readback. `given`: the args the caller itself passed, before the spec's defaults.
+ */
+function whereToLook(op: Operation, args: Record<string, unknown>, given: Record<string, unknown>): string {
   const rb = op.readback;
   const readArgs = rb && Object.fromEntries(Object.entries(rb.args).map(([k, v]) => [k, fillTemplate(v, args)]));
+  // a readback's arg is its template's text around the write's args: repeated only when all of it is a value the caller passed
+  const passed = new Set(Object.values(given).map(asText));
+  const own = readArgs && Object.values(readArgs).every((v) => passed.has(v));
   // a read the write carries is no op of the site to call: its page is where to look
   const read = !rb
     ? ""
     : "op" in rb
-      ? `, or with its readback: the read ${rb.op} with args ${JSON.stringify(readArgs)}`
-      : `, or where its readback ${rb.read.name} reads: ${fillTrigger(rb.read.trigger, readArgs!).url}`;
+      ? `, or with its readback: the read ${rb.op}${own ? ` with args ${JSON.stringify(readArgs)}` : ""}`
+      : `, or where its readback ${rb.read.name} reads: ${shownAddress(fillTrigger(rb.read.trigger, readArgs!).url)}`;
   if (!op.trigger) return `. Look on the site: it sent no request; its local command ran on this machine${read}`;
-  return `. Look on ${fillTrigger(op.trigger, args).url}${read}`;
+  return `. Look on ${shownAddress(fillTrigger(op.trigger, args).url)}${read}`;
 }
 
 /** The answer while the site cools down (`coolAfter`): nothing is sent. */
@@ -1228,11 +1469,21 @@ interface Keep {
 /**
  * An ok answer as the caller asked for it: kept as the cache entry, compared with its watcher's
  * baseline and kept in its place, then shaped by its view. `hit`: the cache entry this answer is,
- * served from it (not kept again). Only a `changes` call moves a baseline.
+ * served from it (not kept again). Only a `changes` call moves a baseline. `unkept`: why this answer
+ * is not the looked-up session's, so it is neither kept nor compared with that session's baseline.
  */
-function shape(out: CallResult, op: Operation, opts: CallOptions, keep?: Keep, hit?: Snapshot): CallResult {
+function shape(
+  out: CallResult,
+  op: Operation,
+  opts: CallOptions,
+  keep?: Keep,
+  hit?: Snapshot,
+  unkept?: string,
+): CallResult {
   let changes: Changes | undefined;
-  if (keep) {
+  if (keep && unkept) {
+    if (keep.watch) changes = { first: true, retained: false, reason: unkept };
+  } else if (keep) {
     const kept = {
       data: out.data,
       ...(out.nextPage !== undefined ? { nextPage: out.nextPage } : {}),
@@ -1370,16 +1621,39 @@ async function run(
   const log: Attempt[] = [];
   const siteName = site.name;
   const { theirs, proof } = how;
+  /** the args the caller passed: `args` takes the spec's defaults below, which are its author's text */
+  const given = args;
   /** the jar as the call found it: a value it rotated out can still be quoted in a reason */
   let jar: Session | undefined;
   /** this write's ledger record, settled with what the call did */
   let ledger: string | undefined;
+  /** what the call's sends captured (the ctx's, made later): any text field of the result can quote it */
+  const seen: Pick<Ctx, "seen" | "seenValues"> = { seen: [], seenValues: [] };
   /** the site's cool-down this call was answered from, sending nothing: no news for the registry */
   let held: CoolDown | undefined;
   /** the site's budget was spent, or API_ANYTHING_PACE is wrong, so nothing was sent: no news for the registry either */
   let spent = false;
   /** where this read's answers are kept, when the call asked for maxAgeMs or changes */
   let keep: Keep | undefined;
+  /** `sessionPrint` of the session `keep` was looked up for */
+  let keptFor: string | undefined;
+  /**
+   * Why this call's answer is not kept: the call changed who is answering (a re-imported login, the
+   * profile's cookies, a cookie the answer set), so it is not the answer of the session `keep` names.
+   * Not filed under the new identity either: an answer that signs the session out, or another
+   * process's login or logout meanwhile, would leave it under a session that did not make it.
+   */
+  const moved = (): string | undefined => {
+    let now: string | undefined;
+    try {
+      now = sessionPrint(op, callSession(site, op, loadSession(siteName), theirs), site.loginCookies);
+    } catch {
+      // an unreadable session is not the one looked up
+    }
+    return now === keptFor
+      ? undefined
+      : "the session changed during the call (a sign-in was renewed, or the site set a new cookie), so this answer was not kept; the next call keeps its own";
+  };
   const done = async (r: Result): Promise<CallResult> => {
     let f = finish(r, op, siteName, log);
     // A forced call the site answered ends the cool-down: before its readback, which may start another.
@@ -1388,11 +1662,20 @@ async function run(
     if (op.readback && log.length && (f.write === "accepted" || f.write === "may_have_applied"))
       f = await readBack(site, theirs, op, args, f, opts);
     if (!op.readOnly && f.nextCall?.action === "check_site")
-      f.next = `${f.next ?? "check the site before any retry"}${whereToLook(op, args)}`;
-    const sessions = [jar, sessionOrNone(siteName)];
-    if (f.reason) f.reason = hide(f.reason, sessions, true);
-    if (f.next) f.next = hide(f.next, sessions);
-    if (f.heal) f.heal = { ...f.heal, changes: f.heal.changes.map((c) => hide(c, sessions)) };
+      f.next = `${f.next ?? "check the site before any retry"}${whereToLook(op, args, given)}`;
+    const unsaved = log.find((a) => a.unsaved)?.unsaved;
+    if (unsaved) {
+      f.warning = unsavedWarning(siteName, unsaved);
+      f.next ??= `the write was sent: do not send it again. The session the site set during it was not saved; ${unsavedNext(siteName)}`;
+    }
+    // the jar is read again only when there is text to hide its values from (a plain success has none)
+    if (f.reason || f.next || f.warning || f.heal) {
+      const sessions = [jar, sessionOrNone(siteName), ...captured(seen)];
+      if (f.reason) f.reason = hide(f.reason, sessions, true);
+      if (f.next) f.next = hide(f.next, sessions);
+      if (f.warning) f.warning = hide(f.warning, sessions);
+      if (f.heal) f.heal = { ...f.heal, changes: f.heal.changes.map((c) => hide(c, sessions)) };
+    }
     if (ledger) settleWrite(ledger, f.write ?? "may_have_applied", f);
     // a proof's rate limit or block is the site's, as any call's; a spent budget is no answer of the site
     if (!spent) coolAfter(siteName, op, f, log);
@@ -1412,9 +1695,12 @@ async function run(
       afterCall(siteName, op, how.source, out, {
         fetchImpl: opts.fetchImpl,
         minIntervalMs: opts.minIntervalMs,
+        // the caller's own values: a heal learned from a run made with them, and its heal-back shares no copy
+        args: given,
       });
     }
-    if (out.ok && !proof && out.data !== undefined) return shape(out, op, opts, keep);
+    if (out.ok && !proof && out.data !== undefined)
+      return shape(out, op, opts, keep, undefined, keep ? moved() : undefined);
     return out;
   };
   const write = !op.readOnly;
@@ -1463,7 +1749,8 @@ async function run(
   if (unknown) return done({ ok: false, class: "input", reason: unknown, next: nextFor("input", siteName, op) });
   // Resolved once: the tier-3 trigger and its answer's match take a default just as the request does.
   args = withDefaults(op, args);
-  // The session before any kept answer: one is only ever served to the session it was for.
+  // The session before any kept answer: one is only ever served to the session it was for, and an
+  // answer is kept only while the session is still that one when the call ends (`moved`).
   let session: Session;
   try {
     if (theirs) dropUnbound(siteName);
@@ -1475,8 +1762,10 @@ async function run(
   // the args as the request takes them: one that cannot go is refused before any kept answer is looked up
   let filled: string | undefined;
   try {
-    if (op.local) filled = fillTemplate(op.local.command, requestArgs(op, args));
-    else buildRequest(op, args, session);
+    if (op.local) {
+      const cmd = op.local.command;
+      filled = within(() => fillTemplate(cmd, requestArgs(op, args)), DEADLINE.args);
+    } else within(() => buildRequest(op, args, session), DEADLINE.args);
   } catch (e) {
     return done(unsendable(siteName, op, e));
   }
@@ -1484,6 +1773,7 @@ async function run(
   // A write is never kept or answered from a kept answer: each call is the user's action.
   if (!write && !proof && (opts.maxAgeMs !== undefined || watching)) {
     const id: Identity = { site: siteName, op, args, session: sessionPrint(op, session, site.loginCookies) };
+    keptFor = id.session;
     keep = {
       cache: cacheKey(id),
       ...(watching ? { watch: watchKey(id, opts.watch ?? DEFAULT_WATCH) } : {}),
@@ -1563,6 +1853,16 @@ async function run(
     try {
       gate = beginWrite(siteName, op.name, args, { again: opts.again, idempotencyKey: opts.idempotencyKey });
     } catch (e) {
+      // Another process holds the ledger, maybe recording this same write: never sent past it, even with again.
+      if (e instanceof LockBusy)
+        return done({
+          ok: false,
+          class: "error",
+          reason: `the write was not sent: ${e.message}`,
+          next: e.next,
+          nextCall: { action: "retry" },
+          retry: "safe",
+        });
       // Without a record a repeat cannot be caught: only a caller that already said "send it again" goes on.
       if (!opts.again)
         return done({
@@ -1618,6 +1918,7 @@ async function run(
     shared: site.shared,
     unconfirmed: capped,
     gen,
+    ...seen,
     ...(sendBudget ? { budget: sendBudget } : {}),
   };
   // Why a call ran above tier 1, so a slow call explains itself.
@@ -1625,11 +1926,40 @@ async function run(
   const noted = (a: Attempt) => success(a, notes.length ? { reason: notes.join("; ") } : {});
   let examplesChecked = false;
   let plainTried = false;
+  /**
+   * A remembered escalation is a speed hint: when the tier it names fails a read, the call starts once
+   * more at the op's own tier, where an answer forgets it. `hinted` is that tier until then; `fellFrom`
+   * is its failure, which ends the call if the ladder climbs back to it, so it is not tried twice.
+   */
+  let hinted = !write && remembered !== undefined && tier > op.minTier ? tier : undefined;
+  let fellFrom: { tier: Tier; a?: Attempt } | undefined;
+  const fallBack = (why: string) => {
+    notes.push(`tier ${tier}, remembered from an earlier call, ${why}; tried tier ${op.minTier} again`);
+    tier = op.minTier as Tier;
+    hinted = undefined;
+  };
+  const failed = (x: Attempt, at: Tier, reason: string): Promise<CallResult> =>
+    done({
+      ok: false,
+      class: x.class,
+      tier: at,
+      reason,
+      next: nextFor(x.class, siteName, op, x, signIn?.text),
+      ...(x.class === "auth" && signIn ? { nextCall: signIn.step } : {}),
+      ...stepOf(x),
+      ...(x.server ? { server: true as const } : {}),
+    });
   // A send the budget refuses, at any tier or retry, ends the call: nothing more went.
   const ladder = async (): Promise<CallResult> => {
     for (;;) {
+      if (fellFrom?.a && tier >= fellFrom.tier) return failed(fellFrom.a, fellFrom.tier, notes.join("; "));
       if (tier > ctx.maxTier) return done(tierBlocked(site, op, { tier, maxTier: ctx.maxTier }, opts.maxTier, notes));
       if (tier > 1 && !browserAvailable()) {
+        if (hinted === tier) {
+          fellFrom = { tier };
+          fallBack("needs a Chromium browser, and none was found");
+          continue;
+        }
         return done({
           ok: false,
           class: "blocked",
@@ -1648,18 +1978,16 @@ async function run(
         return done(noted(a));
       }
       const fail = (x = a, reason = a.note ? `${a.reason}; ${a.note}` : a.reason): Promise<CallResult> =>
-        done({
-          ok: false,
-          class: x.class,
-          tier,
-          reason,
-          next: nextFor(x.class, siteName, op, x, signIn?.text),
-          ...(x.class === "auth" && signIn ? { nextCall: signIn.step } : {}),
-          ...stepOf(x),
-          ...(x.server ? { server: true as const } : {}),
-        });
+        failed(x, tier, reason);
       // Approval covers this transport and session, not a retry in another profile or with refreshed cookies.
       if (write && (opts.callOnly || !notRun(a))) return fail();
+      // A rate limit or a 451 is the site's answer to this client and network, and `input` the args':
+      // another tier meets the same. Anything else may be the remembered tier's own (a lapsed profile).
+      if (hinted === tier && a.class !== "rate" && a.class !== "input" && a.status !== 451) {
+        fellFrom = { tier, a };
+        fallBack(`said ${a.class} (${a.reason})`);
+        continue;
+      }
       // Plain HTTP refused a read from a site with no login on record. Some walls refuse a client that
       // claims to be Chrome without Chrome's TLS (Hacker News's 419 "Sorry"): the same request goes once
       // more without the browser's identity headers, before any recovery or browser. Nothing is kept, so
@@ -1683,11 +2011,12 @@ async function run(
       if (a.class === "blocked" && a.missing && !write && !examplesChecked && !opts.callOnly) {
         examplesChecked = true;
         const examples = exampleArgs(op);
-        if (
-          examples &&
-          !sameArgs(examples, args, op) &&
-          (await attempt({ ...ctx, args: examples }, op, tier)).class === "ok"
-        ) {
+        const b =
+          examples && !sameArgs(examples, args, op) ? await attempt({ ...ctx, args: examples }, op, tier) : undefined;
+        // a 429 is the site's answer to this client: a browser would only add load, and the wait is recorded
+        if (b?.class === "rate")
+          return fail(b, `tier ${tier} said blocked (${a.reason}); the example args: ${b.reason}`);
+        if (b?.class === "ok") {
           return done({
             ok: false,
             class: "input",
@@ -1721,12 +2050,7 @@ async function run(
         authStep = 3;
         // Session values (a bearer, a guest token) come from the site's own requests: a trigger run
         // refreshes them, and for a read its answer is this call's answer.
-        if (
-          op.readOnly &&
-          ctx.maxTier >= 3 &&
-          browserAvailable() &&
-          op.slots.some((s) => s.ref?.startsWith("session:"))
-        ) {
+        if (op.readOnly && ctx.maxTier >= 3 && fellFrom?.tier !== 3 && browserAvailable() && holdsSessionValue(op)) {
           const b = await attempt(ctx, op, 3);
           if (b.class === "ok") {
             const why = [...notes, `tier ${tier} said ${a.class} (${a.reason})`].join("; ");
@@ -1737,12 +2061,7 @@ async function run(
         }
         // A write's page-issued token (a CSRF field, fb_dtsg) went stale, and a login renews only cookies:
         // run the trigger as learning does, the write intercepted and never sent, to refresh it; retry once.
-        if (
-          !op.readOnly &&
-          ctx.maxTier >= 3 &&
-          browserAvailable() &&
-          op.slots.some((s) => s.ref?.startsWith("session:"))
-        ) {
+        if (!op.readOnly && ctx.maxTier >= 3 && browserAvailable() && holdsSessionValue(op)) {
           try {
             await runOpTrigger(siteName, op, args, { intercept: true });
             continue;
@@ -1758,7 +2077,15 @@ async function run(
       // attempt tells them apart, for a read only: a page can send a request more than once (its own
       // scripts, a retry after a navigation or a reset), and a write is sent once. When the attempt does
       // not get the data, the call ends with tier 1's answer.
-      if (a.class === "auth" && tier === 1 && !write && ctx.maxTier >= 2 && browserAvailable() && noLogin()) {
+      if (
+        a.class === "auth" &&
+        tier === 1 &&
+        !write &&
+        ctx.maxTier >= 2 &&
+        fellFrom?.tier !== 2 &&
+        browserAvailable() &&
+        noLogin()
+      ) {
         const b = await attempt(ctx, op, 2);
         if (b.class === "ok") {
           if (!proof) rememberTier(siteName, op.name, 2);
@@ -1791,9 +2118,10 @@ export async function heal(
   const t0 = Date.now();
   const log: Attempt[] = [];
   let resolved: Operation | undefined;
+  const seen: Pick<Ctx, "seen" | "seenValues"> = { seen: [], seenValues: [] };
   const done = (r: Result, extra: { strategy?: string } = {}): CallResult & { strategy?: string } => {
     const f = finish(r, resolved, resolved ? siteName : undefined, log);
-    const sessions = [resolved ? sessionOrNone(siteName) : undefined];
+    const sessions = [resolved ? sessionOrNone(siteName) : undefined, ...captured(seen)];
     if (f.reason) f.reason = hide(f.reason, sessions, true);
     if (f.next) f.next = hide(f.next, sessions);
     if (f.heal) f.heal = { ...f.heal, changes: f.heal.changes.map((c) => hide(c, sessions)) };
@@ -1838,6 +2166,7 @@ export async function heal(
     shared: site.shared,
     unconfirmed: capped,
     gen: randomBytes(8).toString("hex"),
+    ...seen,
   };
   const tier = Math.min(Math.max(op.minTier, rememberedTier(siteName, op.name) ?? 1), 2) as Tier;
   const h = await safeHeal(

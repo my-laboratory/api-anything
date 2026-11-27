@@ -1,6 +1,6 @@
 /** Classify every response, never by status code alone. See DESIGN.md "Failure classifier". */
-import { type HTMLElement, parse as parseHtml } from "node-html-parser";
-import { templateRefs } from "./codec.js";
+import type { HTMLElement } from "node-html-parser";
+import { BodyTooDeep, templateRefs } from "./codec.js";
 import {
   extract,
   extractEmbedded,
@@ -8,11 +8,14 @@ import {
   getPath,
   getPathRegex,
   inferShape,
+  PageTooLarge,
   parseBody,
+  parsePage,
   parseShown,
   pick,
   pickEntry,
   splitRegex,
+  tagsOf,
 } from "./extract.js";
 import { siteOf } from "./session.js";
 import type { Operation, ResponseSpec } from "./spec.js";
@@ -54,7 +57,7 @@ export interface Observed {
   body: string;
   /** final URL after redirects, when known */
   url?: string;
-  /** the first answer was a redirect, followed to `url` */
+  /** the first answer was a redirect, followed to `url`; false when the transport knows it was not */
   redirected?: boolean;
 }
 
@@ -74,7 +77,8 @@ const CHALLENGES: [string, RegExp | undefined, RegExp?][] = [
   [
     "AWS WAF",
     /awsWafCookieDomainList|gokuProps|<title>Human Verification<\/title>/i,
-    /AwsWafIntegration|\.awswaf\.com|\/__challenge_[\w-]+\/[^"']*challenge\.js/i,
+    // both runs bounded: unbounded, a body of `/__challenge_x/` openings is rescanned from each one
+    /AwsWafIntegration|\.awswaf\.com|\/__challenge_[\w-]{1,128}\/[^"']{0,512}challenge\.js/i,
   ],
   ["Amazon", /automated access to Amazon data|\/errors\/validateCaptcha/i],
   ["Imperva", /Incapsula incident/i, /_Incapsula_Resource/i],
@@ -97,12 +101,21 @@ const CHALLENGE_TITLE =
 const LOGIN_SAID =
   /"require_login"\s*:\s*true|login_required|not logged in|(log|sign) ?in to continue|please (log|sign) ?in|authentication required|bad authentication|could not authenticate|bad guest token|invalid session|session (has )?expired|invalid (application-id or )?api[ _-]?key|api[ _-]?key (is )?(invalid|expired)/i;
 const LOGIN = new RegExp(`${LOGIN_SAID.source}|type=["']password["']|accounts\\.google\\.com\\/ServiceLogin`, "i");
-/** A sign-in form: a password field next to a username field, a current-password hint, or a form posting to a login path. */
-export const signInForm = (body: string) =>
-  /type=["']?password/i.test(body) &&
-  /<input[^>]*name=["']?(user(name)?|e-?mail|login|session_key)\b|autocomplete=["']?(current-password|username)|<form[^>]*action=["']?[^"'>\s]*(log_?in|sign_?in|sign-in|session)/i.test(
-    body,
-  );
+const USER_FIELD = /name=["']?(user(name)?|e-?mail|login|session_key)\b/i;
+const LOGIN_ACTION = /log_?in|sign_?in|sign-in|session/i;
+/**
+ * A sign-in form: a password field next to a username field, a current-password hint, or a form posting to a login path.
+ * The whole body is read, since the form may sit deep in a large page, one input or form tag at a time (`tagsOf`).
+ */
+export function signInForm(body: string): boolean {
+  if (!/type=["']?password/i.test(body)) return false;
+  if (/autocomplete=["']?(current-password|username)/i.test(body)) return true;
+  for (const tag of tagsOf(body, "input")) if (USER_FIELD.test(tag.text)) return true;
+  // every action= of the tag, not only its first (a data-action before the real one)
+  for (const tag of tagsOf(body, "form"))
+    for (const action of tag.text.matchAll(/action=["']?([^"'>\s]*)/gi)) if (LOGIN_ACTION.test(action[1]!)) return true;
+  return false;
+}
 const LOGIN_URL = /\/(login|signin|sign_in|sign-in|accounts\/login|i\/flow\/login|onboarding|ServiceLogin)(\/|$|\?)/i;
 /** The URL's path is a sign-in page's, whether it was asked for or redirected to. */
 export function loginPath(url: string): boolean {
@@ -110,6 +123,17 @@ export function loginPath(url: string): boolean {
     return LOGIN_URL.test(new URL(url).pathname);
   } catch {
     return false;
+  }
+}
+/** The sign-in path a redirect's Location names, unless the op asks for a sign-in path itself. */
+function loginLocation(op: Operation, r: Observed): string | undefined {
+  const at = r.headers.location;
+  if (!at || !op.request) return undefined; // a local op answers from a command: no redirect of its own
+  try {
+    const u = new URL(at, r.url ?? op.request.url);
+    return LOGIN_URL.test(u.pathname) && !LOGIN_URL.test(new URL(op.request.url).pathname) ? u.pathname : undefined;
+  } catch {
+    return undefined;
   }
 }
 /**
@@ -177,10 +201,14 @@ export function htmlFinds(recipe: HtmlRecipe, items: ReturnType<typeof extractHt
 }
 
 /** The html/embedded recipe finds data here (a non-empty list, or a value). Never throws. */
-function recipeFinds(op: Operation, body: string): boolean {
+function recipeFinds(
+  op: Operation,
+  body: string,
+  readHtml: (recipe: HtmlRecipe) => ReturnType<typeof extractHtml>,
+): boolean {
   try {
     if (op.response.format === "html")
-      return !!op.response.html && htmlFinds(op.response.html, extractHtml(body, op.response.html));
+      return !!op.response.html && htmlFinds(op.response.html, readHtml(op.response.html));
     if (op.response.format === "embedded") {
       const d = extract(op.response, body);
       return d !== undefined && !(Array.isArray(d) && !d.length);
@@ -230,7 +258,7 @@ export function emptyResults(body: string, recipe: { items: string; empty?: stri
     if (recipe.empty && parseShown(body).querySelector(recipe.empty)) return `"${recipe.empty}" is on the page`;
     const parts = containerOf(recipe.items);
     if (!parts) return undefined;
-    const box = parseHtml(body).querySelector(parts.container);
+    const box = parsePage(body).querySelector(parts.container);
     if (!box) return undefined;
     const tag = /^[a-z][a-z0-9-]*/i.exec(parts.item)?.[0];
     return box.querySelector(tag ?? "*") ? undefined : `the container of "${recipe.items}" is on the page and empty`;
@@ -243,7 +271,7 @@ export function emptyResults(body: string, recipe: { items: string; empty?: stri
 export const MAX_RETRY_AFTER_MS = 24 * 3600_000;
 
 /** " (retry after 120 s)" and its wait in ms, from a Retry-After header in seconds or as an HTTP date. */
-function retryAfter(headers: Record<string, string>, now = Date.now()): { text: string; ms?: number } {
+export function retryAfter(headers: Record<string, string>, now = Date.now()): { text: string; ms?: number } {
   const v = headers["retry-after"]?.trim();
   if (!v) return { text: "" };
   const wait = (ms: number) => Math.min(Math.max(0, ms), MAX_RETRY_AFTER_MS);
@@ -253,6 +281,13 @@ function retryAfter(headers: Record<string, string>, now = Date.now()): { text: 
     ? { text: "" }
     : { text: ` (the server says retry after ${new Date(t).toISOString()})`, ms: wait(t - now) };
 }
+
+/** GraphQL error codes (`extensions.code`) whose meaning is not in doubt, in the order they decide. */
+const GRAPHQL_CODES: [string[], Class][] = [
+  [["PERSISTED_QUERY_NOT_FOUND", "PERSISTED_QUERY_NOT_SUPPORTED"], "drift"],
+  [["RATE_LIMITED", "RATE_LIMIT_EXCEEDED", "THROTTLED", "TOO_MANY_REQUESTS"], "rate"],
+  [["UNAUTHENTICATED"], "auth"],
+];
 
 /** A GraphQL errors array's verdict; `input` for a not-found entity. */
 function graphqlErrors(errors: unknown[], extra = ""): Classified {
@@ -266,6 +301,13 @@ function graphqlErrors(errors: unknown[], extra = ""): Classified {
       ),
     )
     .join(" ");
+  // A machine code says what the prose may not ("Access denied" with UNAUTHENTICATED), so a known one
+  // decides first; `type` (an older field) does not hide it.
+  const codes = new Set(
+    errors.map((e) => String((e as { extensions?: { code?: unknown } })?.extensions?.code ?? "").toUpperCase()),
+  );
+  const coded = GRAPHQL_CODES.find(([names]) => names.some((n) => codes.has(n)))?.[1];
+  if (coded) return is(coded, `GraphQL: ${snippet(msg)}`);
   if (DRIFT.test(msg)) return is("drift", `GraphQL: ${snippet(msg)}`);
   if (LOGIN.test(msg)) return is("auth", `GraphQL: ${snippet(msg)}`);
   if (RATE.test(msg)) return is("rate", `GraphQL: ${snippet(msg)}`);
@@ -461,7 +503,7 @@ function hidden(el: HTMLElement | null): boolean {
 /** The error a form page shows, if any. Never throws. */
 function formError(body: string): string | undefined {
   try {
-    const doc = parseHtml(body);
+    const doc = parsePage(body);
     const shown = (sel: string, words: boolean) =>
       doc.querySelectorAll(sel).find((el) => {
         const t = el.text.replace(/\s+/g, " ").trim();
@@ -584,10 +626,10 @@ function shapeKept(expected: Record<string, string>, data: unknown): number {
  * none (an ad, a shelf), so a list of only those empties too: missing data, which the example args
  * tell from drift.
  */
-function pickEmptied(op: Operation, list: unknown): string | undefined {
+function pickEmptied(op: Operation, list: unknown, readPicked: (data: unknown) => unknown): string | undefined {
   const fields = op.response.pick;
   if (!fields?.length || !Array.isArray(list) || !list.length) return undefined;
-  if ((pick(list, fields) as unknown[]).length) return undefined;
+  if ((readPicked(list) as unknown[]).length) return undefined;
   return `none of the ${list.length} items has a picked field (${fields.join(", ")})`;
 }
 
@@ -614,13 +656,16 @@ function classifyResponse(
   r: Observed,
   readJson: () => unknown,
   readTarget = (data: unknown) => getPath(data, op.response.extract),
+  readPicked = (data: unknown) =>
+    op.response.pick?.length && data !== undefined ? pick(data, op.response.pick) : data,
+  readHtml = (recipe: HtmlRecipe) => extractHtml(r.body ?? "", recipe),
 ): Classified {
   const body = r.body ?? "";
   const ct = (r.headers["content-type"] ?? "").toLowerCase();
   const isHtml = ct.includes("html") || /^\s*<(!doctype|html)/i.test(body);
   const wantsJson = op.response.format === "json";
 
-  const wall = botWall(r, wantsJson, () => recipeFinds(op, body));
+  const wall = botWall(r, wantsJson, () => recipeFinds(op, body, readHtml));
   if (wall) return is("blocked", wall);
 
   const { text: wait, ms: waitMs } = retryAfter(r.headers);
@@ -643,9 +688,10 @@ function classifyResponse(
   // Laravel answers a stale CSRF token with 419, Rails with 422 InvalidAuthenticityToken. A bot
   // wall answers 419 too (Hacker News: "Sorry" to a non-browser claiming Chrome), so the reason
   // names CSRF only when the body does.
-  const csrf = CSRF_FAILED.test(body) || (r.status === 419 && /page expired/i.test(body));
-  if (r.status === 419 || ((r.status === 400 || r.status === 422) && csrf)) {
-    return is("auth", `HTTP ${r.status}: ${csrf ? "CSRF check failed: " : ""}${snippet(body)}`);
+  if (r.status === 419 || r.status === 400 || r.status === 422) {
+    const csrf = CSRF_FAILED.test(body) || (r.status === 419 && /page expired/i.test(body));
+    if (r.status === 419 || csrf)
+      return is("auth", `HTTP ${r.status}: ${csrf ? "CSRF check failed: " : ""}${snippet(body)}`);
   }
   if (r.status === 401) return is("auth", `HTTP 401: ${snippet(body)}`);
   if (r.status === 403) {
@@ -653,7 +699,8 @@ function classifyResponse(
       ? is("auth", `HTTP 403 with login markers: ${snippet(body)}`)
       : { ...is("blocked", `HTTP 403 with no login or challenge markers: ${snippet(body)}`), missing: true };
   }
-  if (r.url) {
+  // an answer known not to be redirected was asked for at that address (an arg can spell /login in a path)
+  if (r.url && r.redirected !== false) {
     try {
       const u = new URL(r.url);
       if (LOGIN_URL.test(u.pathname) && (op.request ? !LOGIN_URL.test(new URL(op.request.url).pathname) : true)) {
@@ -663,6 +710,10 @@ function classifyResponse(
       /* not a URL; ignore */
     }
   }
+  // A redirect not followed (at tier 3 the page's own request is the hop, and Chrome went on) to a
+  // sign-in page: the session lapsed, which a login fixes and the op's own tier does not.
+  const to = r.status >= 300 && r.status < 400 ? loginLocation(op, r) : undefined;
+  if (to) return is("auth", `HTTP ${r.status} to ${to}`);
   if (r.status === 404 || r.status === 410) {
     // With the param in the path, 404 usually means that entity doesn't exist. With a rotating id
     // in the path too (Next.js /_next/data/<buildId>/...), it may be a deploy: let the caller check.
@@ -694,7 +745,7 @@ function classifyResponse(
   let data: unknown;
   try {
     data = readJson();
-  } catch {
+  } catch (error) {
     if (!op.readOnly) {
       if (isHtml && !/html/i.test(op.response.contentType ?? "") && signInForm(body))
         return is("auth", "a sign-in form where the write's answer was expected");
@@ -718,6 +769,10 @@ function classifyResponse(
           unfinished: away,
         };
       if (!body.trim()) return missing(`HTTP ${r.status} with an empty body`);
+      // A body no reader here can walk is not a moved shape: nothing was compared, and healing would
+      // re-learn from the same answer. The site did send JSON, so say what its depth did rather than
+      // quoting it back, and let the caller see the cause instead of a snippet.
+      if (error instanceof BodyTooDeep) return is("error", `response is not JSON: ${error.message}`);
       return is("drift", isHtml ? "HTML where JSON was expected" : `response is not JSON: ${snippet(body)}`);
     }
   }
@@ -766,7 +821,7 @@ function classifyResponse(
 
   if (op.response.format === "html") {
     if (!op.response.html) return ok();
-    const items = extractHtml(body, op.response.html);
+    const items = readHtml(op.response.html);
     if (htmlFinds(op.response.html, items)) return ok();
     if (loginPage(body)) return is("auth", "login page instead of content");
     if (emptyResults(body, op.response.html)) return ok("no results");
@@ -779,7 +834,7 @@ function classifyResponse(
   }
   if (op.response.format === "embedded") {
     const found = extract({ ...op.response, pick: undefined }, body);
-    const emptied = pickEmptied(op, found);
+    const emptied = pickEmptied(op, found, readPicked);
     if (found !== undefined && !emptied) return ok();
     if (loginPage(body)) return is("auth", "login page instead of content");
     return missing(emptied ?? "embedded data not found");
@@ -791,7 +846,7 @@ function classifyResponse(
   let gone: string | undefined;
   const scope = op.response.shape ? shapeScope(op, data, target) : undefined;
   // A site that renamed the picked fields: a shared spec has no learned shape to tell, and "no results" would lie.
-  const emptied = pickEmptied(op, target);
+  const emptied = pickEmptied(op, target, readPicked);
   if (op.response.extract && target === undefined) gone = `extract path "${op.response.extract}" missing`;
   else if (emptied) gone = emptied;
   else if (scope && Object.keys(scope.expected).length >= 4 && shapeKept(scope.expected, scope.value) < 0.5) {
@@ -851,6 +906,8 @@ export function judge(op: Operation, r: Observed): Judged {
   let read = false;
   let target: unknown;
   let selected = false;
+  let projected: { data: unknown } | undefined;
+  let items: ReturnType<typeof extractHtml> | undefined;
   const readJson = () => {
     if (!read) {
       parsed = parseBody(r.body ?? "", op.response.xssiPrefix);
@@ -865,10 +922,18 @@ export function judge(op: Operation, r: Observed): Judged {
     }
     return target;
   };
+  const readPicked = (data: unknown) => {
+    if (!projected)
+      projected = { data: data !== undefined && op.response.pick?.length ? pick(data, op.response.pick) : data };
+    return projected.data;
+  };
+  const readHtml = (recipe: HtmlRecipe) => (items ??= extractHtml(r.body ?? "", recipe, r.url));
   let c: Classified;
   try {
-    c = classifyResponse(op, r, readJson, readTarget);
+    c = classifyResponse(op, r, readJson, readTarget, readPicked, readHtml);
   } catch (e) {
+    // nothing was compared, and the same page comes back: an error, with its own words
+    if (e instanceof PageTooLarge) return is("error", e.message);
     return is("error", `the op's response recipe failed: ${(e as Error).message}`);
   }
   if (c.class !== "ok" && !c.lost) return c;
@@ -876,16 +941,20 @@ export function judge(op: Operation, r: Observed): Judged {
     // from the whole answer, before extract and pick throw the rest away
     const page = pageOf(op, r.body, readJson);
     // r.url is the page's final address (redirects included): it is where a relative @href/@src lives
-    if (op.response.format !== "json") return { ...c, data: extract(op.response, r.body, r.url), ...page };
-    const data = readTarget(readJson());
-    return {
-      ...c,
-      data: data !== undefined && op.response.pick?.length ? pick(data, op.response.pick) : data,
-      ...page,
-    };
+    if (op.response.format === "embedded")
+      return { ...c, data: projected ? projected.data : extract(op.response, r.body, r.url), ...page };
+    const data =
+      op.response.format === "text"
+        ? r.body
+        : op.response.format === "html"
+          ? readTarget(op.response.html ? readHtml(op.response.html) : r.body)
+          : readTarget(readJson());
+    return { ...c, data: readPicked(data), ...page };
   } catch (e) {
     // a write's non-JSON answer: hand back its text
     if (!op.readOnly) return { ...c, data: r.body.trim() ? r.body.slice(0, 1000) : null };
+    // not drift: a heal would read the same page again
+    if (e instanceof PageTooLarge) return is("error", e.message);
     return is("drift", `extract failed: ${(e as Error).message}`);
   }
 }

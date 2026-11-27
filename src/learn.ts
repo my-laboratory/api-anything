@@ -19,7 +19,9 @@ import {
 } from "./codec.js";
 import { getPath, inferShape, innerJson, parseBody, xssiOf } from "./extract.js";
 import {
+  besideHoles,
   besideOrigins,
+  cookieTokens,
   credentialName,
   credentialsOf,
   headerName,
@@ -30,9 +32,11 @@ import {
   leafName,
   opaqueToken,
   opUrls,
+  ownTexts,
   SESSION_FIELD,
   SESSION_HEADER,
   scanSecrets,
+  triggerPages,
   URLISH,
 } from "./secrets.js";
 import { loggedIn, parseCookieHeader, type Session } from "./session.js";
@@ -956,6 +960,8 @@ interface Live {
   value?: string;
   /** a stored value that is a credential by the rules in secrets.ts, not a setting the page happens to keep */
   secret?: boolean;
+  /** a part of a cookie (`cookieTokens`): the final check looks for it under its cookie's name */
+  part?: true;
 }
 
 // What to do instead when a request cannot be learned without keeping a credential.
@@ -975,11 +981,18 @@ const sentCookies = (e: Exchange): StoredCookie[] =>
   }));
 
 /**
- * Live session values (8+ chars) a request may repeat: cookies (raw, unquoted, URL-decoded) and the
- * page's localStorage/sessionStorage, including string leaves of a JSON entry (auth SDKs keep
- * tokens that way). A cookie is a `cookie:` ref; a storage value a `session:` ref.
+ * Live session values (8+ chars) a request may repeat: cookies (raw, unquoted, URL-decoded), the
+ * tokens in `sent` (the request's leaves) that a cookie holds as one part of it, and the page's
+ * localStorage/sessionStorage, including string leaves of a JSON entry (auth SDKs keep tokens that
+ * way). A cookie is a `cookie:` ref; a part of one or a storage value a `session:` ref. `own`: what
+ * the op spells of its own accord, which is no part of a cookie (`ownOf`).
  */
-function liveValues(cookies: StoredCookie[], storage: Record<string, string> = {}): Map<string, Live> {
+function liveValues(
+  cookies: StoredCookie[],
+  storage: Record<string, string> = {},
+  sent: string[] = [],
+  own: string[] = [],
+): Map<string, Live> {
   const out = new Map<string, Live>();
   // The first entry to hold a text names it. Any stored entry that holds it as a credential makes
   // it one, whatever the order of the entries.
@@ -1001,6 +1014,10 @@ function liveValues(cookies: StoredCookie[], storage: Record<string, string> = {
     put(value.replace(/^"|"$/g, ""), { ref: `cookie:${name}`, transform: "strip-quotes" });
     put(decoded, { ref: `cookie:${name}`, transform: "url-decode" });
   }
+  // A token the page reads out of a structured cookie and sends by itself. No transform refills a part
+  // of a cookie, so it is a session: value, as a storage entry's leaf is: kept in the session, never the spec.
+  for (const { token, cookie } of cookieTokens(sent, cookies, own))
+    put(token, { ref: `session:${cookie}`, value: token, secret: true, part: true });
   // Apps keep settings and saved requests in storage too. A stored value is a credential under a
   // credential's name or when it is random-looking; a JSON text is judged by its key and its leaves.
   const secret = (v: string, ...names: string[]) =>
@@ -1281,13 +1298,7 @@ function refuseLeftoverText(slots: Slot[], leaves: Leaf[]): void {
   for (const { at } of leaves) {
     const own = slots.find((s) => s.param && s.template !== undefined && key(s.at) === key(at));
     if (!own) continue;
-    // The literal pieces between the holes, braces unescaped. Cut where the holes are, not on a
-    // marker character: the leaf's own text may hold any character, a NUL too.
-    const pieces = [""];
-    own.template!.split(/(\{\{|\}\}|\{[^{}]+\})/).forEach((part, i) => {
-      if (i % 2 && part !== "{{" && part !== "}}") pieces.push("");
-      else pieces[pieces.length - 1] += i % 2 ? part.charAt(0) : part;
-    });
+    const pieces = besideHoles(own.template!);
     const name = leafName(at);
     const named = (SESSION_FIELD.test(name) || SESSION_HEADER.test(name)) && pieces.join("").length >= 8;
     // the separators next to a hole are not part of the token
@@ -1339,12 +1350,43 @@ function covers(at: Step[], leaf: Step[]): boolean {
   return at.slice(0, last).every((step, i) => leaf[i] === step) && (deeper || below);
 }
 
-/** The cookies and storage a learn reads as live: all but the operation's own origins (`besideOrigins`). */
-const ownSession = (input: LearnInput, captured: Request, sent: StoredCookie[] = []) =>
+/** The cookies and storage a learn reads as live: all but the operation's own origins and filled trigger pages (`besideOrigins`). */
+const ownSession = (
+  input: LearnInput,
+  captured: Request,
+  sent: StoredCookie[] = [],
+  triggerArgs: readonly (Args | undefined)[] = input.examples,
+) =>
   besideOrigins(
     { cookies: [...input.cookies, ...sent], values: input.storage ?? {} },
     opUrls({ request: captured, trigger: input.trigger }),
+    triggerPages(input.trigger, triggerArgs),
   );
+
+/**
+ * What the op being learned spells of its own accord (`ownTexts`), and the caller's example values: a
+ * cookie that keeps the address of the page the learn opened holds each of them.
+ */
+const ownOf = (input: LearnInput, captured: Request, triggerArgs: readonly (Args | undefined)[] = input.examples) => [
+  ...ownTexts({ request: captured, trigger: input.trigger }),
+  ...triggerArgs.flatMap((args) => Object.values(args ?? {}).map(asText)),
+];
+
+/** `liveValues` of a learn's own session, with the parts of its cookies that `captured` sends. */
+function liveOf(
+  input: LearnInput,
+  captured: Request,
+  sent?: StoredCookie[],
+  triggerArgs: readonly (Args | undefined)[] = input.examples,
+): Map<string, Live> {
+  const { cookies, values } = ownSession(input, captured, sent, triggerArgs);
+  return liveValues(
+    cookies,
+    values,
+    walk(captured).map((l) => l.value),
+    ownOf(input, captured, triggerArgs),
+  );
+}
 
 /**
  * Step 4: session refs: live cookie/storage values anywhere, per-session fields, credential-named
@@ -1359,6 +1401,7 @@ function sessionRefs(
   captured: Request,
   leaves: Leaf[],
   params: Slot[],
+  triggerArgs: readonly (Args | undefined)[] = input.examples,
 ): {
   request: Request;
   slots: Slot[];
@@ -1366,8 +1409,14 @@ function sessionRefs(
   publicNames: string[];
   settings: string[];
 } {
-  const { cookies, values: storage } = ownSession(input, captured, sentCookies(ex));
-  const live = liveValues(cookies, storage);
+  const { cookies, values: storage } = ownSession(input, captured, sentCookies(ex), triggerArgs);
+  const own = ownOf(input, captured, triggerArgs);
+  const live = liveValues(
+    cookies,
+    storage,
+    leaves.map((l) => l.value),
+    own,
+  );
   // The final check refuses only a copy no pass could make a ref, so there the choice is to refuse or
   // to keep the text as captured. A stored value that is a credential by its storage key's name alone,
   // and neither random-looking nor shaped like a token, is no ground to refuse (a theme under `token`).
@@ -1380,7 +1429,9 @@ function sessionRefs(
   );
   // Stored credentials, whether or not a pass makes them refs: the final check looks for each one.
   const stored = Object.fromEntries(
-    [...live].flatMap(([value, l]) => (l.secret && !nameOnly.has(value) ? [[`storage:${l.ref.slice(8)}`, value]] : [])),
+    [...live].flatMap(([value, l]) =>
+      l.secret && !l.part && !nameOnly.has(value) ? [[`storage:${l.ref.slice(8)}`, value]] : [],
+    ),
   );
   const held = new Set(live.keys());
   const refs: Refs = {
@@ -1424,7 +1475,7 @@ function sessionRefs(
   refuseRepeatedKeys(leaves, refs.slots);
   // A ref'd leaf's value lives in the session, not the spec: blank it.
   for (const s of refs.slots) if (s.ref) request = setAt(request, s.at, "");
-  refuseLeftover(request, refs.slots, { cookies, values, stored });
+  refuseLeftover(request, refs.slots, { cookies, values, stored }, own);
   const listed = [...new Set([...publicNames, ...shipped])];
   // What the passes recorded as a setting, for the session store: a save-time scan skips those names.
   // The learn sees credentials it never stores -- a cookie the request sent, a token in storage no leaf
@@ -1465,7 +1516,7 @@ function sessionRefs(
  * leaf that holds each value is the field a user would mark public. The deepest leaf names a hit,
  * not the containers around it; a hit no leaf holds (a key, the URL's fragment) keeps its path.
  */
-function placed(request: Request, live: Session, whole: string[]): string[] {
+function placed(request: Request, live: Session, whole: string[], own: string[]): string[] {
   const split = (hit: string) => {
     const i = hit.indexOf(" holds the live ");
     return [hit.slice(2, i), hit.slice(i)] as const;
@@ -1473,7 +1524,7 @@ function placed(request: Request, live: Session, whole: string[]): string[] {
   const leaves = walk(request);
   const at = new Map(leaves.map((l) => [l.at.join(" > "), l.at]));
   const texts = Object.fromEntries(leaves.map((l) => [l.at.join(" > "), l.value]));
-  const hits = scanSecrets(texts, live).secrets.map(split);
+  const hits = scanSecrets(texts, live, undefined, own).secrets.map(split);
   const deepest = hits.filter(
     ([where, what]) => !hits.some(([w, x]) => x === what && covers(at.get(where)!, at.get(w)!)),
   );
@@ -1500,9 +1551,9 @@ interface Known {
  * could turn into a ref (base64, encoded twice, too short to template) fails closed here. No name
  * exempts a leaf, one marked public included: that mark keeps a pass from recording a value by its
  * name, it waives no cookie and no stored credential. Exempt is the caller's own example, for
- * stored values.
+ * stored values; and `own`, what the op spells of its own accord, for the parts of a cookie.
  */
-function refuseLeftover(request: Request, slots: Slot[], known: Known): void {
+function refuseLeftover(request: Request, slots: Slot[], known: Known, own: string[]): void {
   const example = (at: Step[]) => slots.some((s) => s.param && (key(s.at) === key(at) || covers(s.at, at)));
   const templates = Object.fromEntries(
     slots.flatMap((s) => (s.template !== undefined ? [[s.at.join(" > "), s.template]] : [])),
@@ -1518,8 +1569,8 @@ function refuseLeftover(request: Request, slots: Slot[], known: Known): void {
       rest = setAt(rest, at, "");
       gone.push(at);
     }
-    const whole = scanSecrets({ request: rest, templates, slots: refNames }, live).secrets;
-    return whole.length ? placed(rest, live, whole) : [];
+    const whole = scanSecrets({ request: rest, templates, slots: refNames }, live, undefined, own).secrets;
+    return whole.length ? placed(rest, live, whole, own) : [];
   };
   const secrets = [
     ...look({ cookies: known.cookies, values: known.values }),
@@ -1977,7 +2028,12 @@ interface LearnedLookup {
  * it carries; or why it cannot be one. A lookup is sent with the op's session as it is: a value the
  * page makes, a stored session value or a nonce would need more than a template.
  */
-function learnLookup(input: LearnInput, e: Exchange, params: string[]): LearnedLookup | string {
+function learnLookup(
+  input: LearnInput,
+  e: Exchange,
+  params: string[],
+  triggerArgs: readonly (Args | undefined)[] = input.examples,
+): LearnedLookup | string {
   const only = (a: Args) => Object.fromEntries(params.flatMap((k) => (a[k] !== undefined ? [[k, a[k]]] : [])));
   const [a1, a2] = input.examples;
   let l: Learned;
@@ -1998,6 +2054,7 @@ function learnLookup(input: LearnInput, e: Exchange, params: string[]): LearnedL
       },
       new Map(),
       false,
+      triggerArgs,
     );
   } catch (err) {
     return `cannot be learned (${(err as Error).message.split(". ")[0]})`;
@@ -2038,12 +2095,12 @@ function derivedSlots(
   args: Args,
   pages: string[],
   warnings: string[],
+  triggerArgs: readonly (Args | undefined)[] = input.examples,
 ): Derived {
   const out: Derived = { slots: [], params: new Set(), types: new Map(), unproven: [] };
   const two = !!input.exchanges2 && !!input.examples[1];
   const kept = new Set((input.derived ?? []).map((d) => key(d.at)));
-  const own = ownSession(input, captured, sentCookies(exchange));
-  const live = liveValues(own.cookies, own.values);
+  const live = liveOf(input, captured, sentCookies(exchange), triggerArgs);
   const found = lookedUp(input.exchanges, exchange, args, pages, (v) => live.has(v));
   if (!found.length) return out;
   // run 2's counterpart: the same request, with example values and the candidate path segments as wildcards
@@ -2067,7 +2124,7 @@ function derivedSlots(
     }
     let l = lookups.get(c.lookup.id);
     if (l === undefined) {
-      l = learnLookup(input, c.lookup, c.params);
+      l = learnLookup(input, c.lookup, c.params, triggerArgs);
       lookups.set(c.lookup.id, l);
     }
     if (typeof l === "string") {
@@ -2112,7 +2169,12 @@ export function learnOperation(input: LearnInput): Learned {
  * pass over the same input saw run 2 disprove. `derive`: look for derived values (a lookup's own
  * template is learned without).
  */
-function learn(input: LearnInput, disproved: Disproved, derive = true): Learned {
+function learn(
+  input: LearnInput,
+  disproved: Disproved,
+  derive = true,
+  triggerArgs: readonly (Args | undefined)[] = input.examples,
+): Learned {
   const { examples } = input;
   const [args1] = examples;
   // a short example is expected to equal leaves that are not its own: only the other disproofs are news
@@ -2129,14 +2191,13 @@ function learn(input: LearnInput, disproved: Disproved, derive = true): Learned 
 
   // 3, derived values: before the params, since a param only the lookup carries has no place here
   const derived = derive
-    ? derivedSlots(input, exchange, captured, args1, pages, warnings)
+    ? derivedSlots(input, exchange, captured, args1, pages, warnings, triggerArgs)
     : { slots: [], params: new Set<string>(), types: new Map<string, Param["type"]>(), unproven: [] };
 
   // 2. params. A request the agent picked by id is its call: an echo-shaped leaf there is evidence
   // (a route resolver posts {path:"/facebook/react"}, the page's own path).
   const locs = input.id !== undefined ? { abs: [], rel: [] } : locations(pages);
-  const own = input.established && ownSession(input, captured);
-  const live = own && liveValues(own.cookies, own.values);
+  const live = input.established && liveOf(input, captured, undefined, triggerArgs);
   let param: ReturnType<typeof paramSlots>;
   try {
     param = paramSlots(
@@ -2160,10 +2221,14 @@ function learn(input: LearnInput, disproved: Disproved, derive = true): Learned 
   }
 
   // 4. session refs: live cookie/storage values anywhere, per-session fields, credential-named values, auth headers
-  let { request, slots, sessionValues, publicNames, settings } = sessionRefs(input, exchange, captured, leaves, [
-    ...param.slots,
-    ...derived.slots,
-  ]);
+  let { request, slots, sessionValues, publicNames, settings } = sessionRefs(
+    input,
+    exchange,
+    captured,
+    leaves,
+    [...param.slots, ...derived.slots],
+    triggerArgs,
+  );
 
   // 5. volatile anchors
   let volatile = volatileAnchors(request, leaves, slots);
@@ -2175,7 +2240,7 @@ function learn(input: LearnInput, disproved: Disproved, derive = true): Learned 
   // 3. two-run diff. A place run 2 disproved was never the param's: learn again without it.
   const found: Disproved = new Map(disproved);
   const { minTier, exchange2, generated } = twoRunDiff(input, exchange, request, slots, match, warnings, found, short);
-  if (found.size > disproved.size) return learn(input, found, derive);
+  if (found.size > disproved.size) return learn(input, found, derive, triggerArgs);
   if (generated.length) {
     ({ request, slots, volatile } = asGenerated({ request: request!, slots, volatile }, generated, sessionValues));
     settings = settings.filter((n) => n in sessionValues);

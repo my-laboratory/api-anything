@@ -1,6 +1,6 @@
 /** Sealing of session and capture files: the key store, the envelope, migration and the no-key fallback. */
 import assert from "node:assert/strict";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -15,7 +15,7 @@ import {
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -41,6 +41,7 @@ import { CAPTURE_TTL_MS, loadSession, mergeCapture, saveSession, sessionFile } f
 import { loadSnapshot, saveSnapshot } from "../src/snapshots.js";
 import { status } from "../src/status.js";
 import type { StoredCookie } from "../src/types.js";
+import { holdInChild, kill, lockChild, raceReady } from "./fixture/locks.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SECRET = "live-session-cookie-value-0123456789";
@@ -223,7 +224,12 @@ test("a passphrase seals without an OS store; a wrong one is a clear error, not 
   process.env.API_ANYTHING_KEY = "wrong horse";
   assert.throws(
     () => loadSession("site"),
-    (e: unknown) => e instanceof SealError && /not the passphrase/.test(e.message) && /API_ANYTHING_KEY/.test(e.next),
+    (e: unknown) =>
+      e instanceof SealError &&
+      /not the passphrase/.test(e.message) &&
+      /API_ANYTHING_KEY/.test(e.next) &&
+      // starting over names every file the old key sealed, the kept answers' store too
+      /to start over, delete .*key-salt\.json.*results\.json.*captures.*snapshots/.test(e.next),
   );
   assert.throws(() => saveSession("site", { cookies: [], values: {} }), /not the passphrase/);
   assert.match(status().problems.find((p) => p.problem === "plaintext")!.detail, /not the passphrase/);
@@ -272,6 +278,26 @@ test("a capture past its 24 h is refused with a next, and deleted; a sealed fres
   assert.throws(() => loadCapture("cstale"), /no capture "cstale"/, "the expired file is gone");
 });
 
+test("a capture past its 24 h is deleted even when it cannot be decrypted; a fresh unreadable one is kept", () => {
+  setKeyStore(memoryStore());
+  mkdirSync(join(home, "captures"), { recursive: true });
+  const file = (id: string) => join(home, "captures", `${id}.json`);
+  writeFileSync(file("cbadold"), `${MAGIC}{"sealed":`);
+  const old = (Date.now() - 25 * 3600_000) / 1000;
+  utimesSync(file("cbadold"), old, old);
+  assert.throws(
+    () => loadCapture("cbadold"),
+    (e: unknown) => e instanceof CaptureUnavailable && /24 h lifetime/.test(e.message) && e.recapture,
+  );
+  assert.equal(existsSync(file("cbadold")), false, "the expired file is gone, though it never decrypted");
+  writeFileSync(file("cbad"), `${MAGIC}{"sealed":`);
+  assert.throws(
+    () => loadCapture("cbad"),
+    (e: unknown) => e instanceof CaptureUnavailable && /integrity check/.test(e.message) && !e.recapture,
+  );
+  assert.equal(existsSync(file("cbad")), true, "a fresh one is left for the user to see");
+});
+
 test("the Keychain store reads with find-generic-password, adds through stdin without -U, and keeps a key added first", () => {
   const dir = mkdtempSync(join(tmpdir(), "aa-security-"));
   const bin = join(dir, "security");
@@ -302,6 +328,108 @@ exit 1
   store.put(Buffer.alloc(32, 7));
   setKeyStore(store);
   assert.equal(loadSession("site").cookies[0]!.value, SECRET);
+});
+
+/* ------------------------------------------------------------ secret-tool failures */
+
+test("Secret Service: no service on the bus, or no bus to autolaunch, means no store; a bus that refuses is an error", {
+  skip: process.platform === "win32" ? "the fake secret-tool is a shell script" : false,
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "aa-secret-tool-"));
+  const fake = (stderr: string) => {
+    writeFileSync(join(dir, "secret-tool"), `#!/bin/sh\necho '${stderr}' >&2\nexit 1\n`);
+    chmodSync(join(dir, "secret-tool"), 0o755);
+  };
+  process.env.PATH = `${dir}${delimiter}${process.env.PATH ?? ""}`;
+  try {
+    process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/nonexistent";
+    fake("secret-tool: The name org.freedesktop.secrets was not provided by any .service files");
+    assert.throws(() => secretTool().get(), KeyUnavailable, "no keyring daemon on the bus: no store here");
+
+    // GLib could not find a bus at all, like the no-bus check before the lookup
+    process.env.DBUS_SESSION_BUS_ADDRESS = "autolaunch:";
+    fake("secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY");
+    assert.throws(() => secretTool().get(), KeyUnavailable, "no bus to autolaunch: no store here");
+
+    process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/nonexistent";
+    fake("secret-tool: Could not connect: Connection refused");
+    assert.throws(
+      () => secretTool().get(),
+      (e: unknown) =>
+        e instanceof SealError &&
+        /could not be reached/.test(e.message) &&
+        /start the D-Bus session bus/.test(e.next) &&
+        /API_ANYTHING_KEY/.test(e.next) &&
+        !/API_ANYTHING_PLAINTEXT/.test(e.next),
+      "a bus that is set but down fails the write instead of becoming a plaintext home",
+    );
+
+    // a never-sealed home: the refused save writes nothing, plaintext or sealed
+    setKeyStore(secretTool());
+    const told: string[] = [];
+    onPlaintext((why) => told.push(why));
+    assert.throws(
+      () => saveSession("site", { cookies: jar(), values: {} }),
+      (e: unknown) => e instanceof SealError && /could not be reached/.test(e.message),
+    );
+    assert.ok(!existsSync(sessionFile("site")), "no plaintext session file");
+    assert.ok(!existsSync(join(home, "sealed.json")));
+    assert.deepEqual(told, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Secret Service with no collection to keep a key in is no store: asked once per process, never per save", {
+  skip: process.platform === "win32" ? "the fake secret-tool is a shell script" : false,
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "aa-secret-tool-"));
+  const log = join(dir, "calls");
+  // what a headless keyring daemon nobody set up answers: the lookup finds nothing, the store has nowhere to go
+  writeFileSync(
+    join(dir, "secret-tool"),
+    `#!/bin/sh\necho "$1" >> '${log}'\nif [ "$1" = store ]; then cat >/dev/null; echo 'secret-tool: Object does not exist at path “/org/freedesktop/secrets/collection/login”' >&2; fi\nexit 1\n`,
+  );
+  chmodSync(join(dir, "secret-tool"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}${delimiter}${path ?? ""}`;
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/nonexistent";
+  try {
+    setKeyStore(secretTool());
+    const first = sealing();
+    assert.equal(first.sealed, false);
+    assert.match(first.sealed ? "" : first.why, /no Secret Service collection/);
+    const asked = readFileSync(log, "utf8");
+    assert.equal(sealing().sealed, false);
+    saveSession("site", { cookies: jar(), values: {} });
+    assert.equal(readFileSync(log, "utf8"), asked, "the store found missing is not asked again");
+    assert.equal(loadSession("site").cookies[0]!.value, SECRET);
+  } finally {
+    process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing item inside a collection is a failing store: nothing is written", {
+  skip: process.platform === "win32" ? "the fake secret-tool is a shell script" : false,
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), "aa-secret-tool-"));
+  writeFileSync(
+    join(dir, "secret-tool"),
+    `#!/bin/sh\nif [ "$1" = store ]; then cat >/dev/null; echo 'secret-tool: Object does not exist at path “/org/freedesktop/secrets/collection/login/42”' >&2; fi\nexit 1\n`,
+  );
+  chmodSync(join(dir, "secret-tool"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}${delimiter}${path ?? ""}`;
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/nonexistent";
+  try {
+    setKeyStore(secretTool());
+    assert.throws(() => saveSession("site", { cookies: jar(), values: {} }), SealError);
+    assert.ok(!existsSync(sessionFile("site")), "no plaintext session file");
+  } finally {
+    process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /* ------------------------------------------------------------ review fixes */
@@ -381,11 +509,22 @@ test("fail closed: once a home has sealed, a missing key store refuses writes (m
 
   for (const dropMarker of [false, true]) {
     if (dropMarker) rmSync(join(home, "sealed.json"));
-    setKeyStore(null);
+    // the store that sealed them is the one configured, but it is not here (no binary, no bus)
+    setKeyStore({
+      name: "memory",
+      get() {
+        throw new KeyUnavailable("memory is not here");
+      },
+      put() {},
+    });
     process.env.API_ANYTHING_PLAINTEXT = "1"; // not even the plaintext choice writes over a sealed home
     assert.throws(
       () => saveSession("site", { cookies: jar("plain"), values: {} }),
-      (e: unknown) => e instanceof SealError && /not available here/.test(e.message) && /memory key store/.test(e.next),
+      (e: unknown) =>
+        e instanceof SealError &&
+        /not available here/.test(e.message) &&
+        /memory key store/.test(e.next) &&
+        /start over unsealed here, delete .*sealed\.json.*results\.json/.test(e.next),
     );
     assert.throws(() => saveSession("other", { cookies: jar("plain"), values: {} }), SealError);
     assert.ok(!existsSync(sessionFile("other")));
@@ -394,32 +533,46 @@ test("fail closed: once a home has sealed, a missing key store refuses writes (m
   }
 });
 
-test("key creation: the lock is not taken from a live holder, however old, and is taken from a dead one", () => {
+test("key creation: another live process's key lock makes keyLock throw its SealError on timeout, without running fn; killing it frees the lock at once", async () => {
   const file = join(home, "data-key");
-  writeFileSync(`${file}.lock`, String(process.ppid));
-  const old = new Date(Date.now() - 30_000);
-  utimesSync(`${file}.lock`, old, old);
+  const child = await holdInChild(file);
   let ran = false;
-  assert.throws(
-    () =>
-      keyLock(
-        file,
-        () => {
-          ran = true;
-        },
-        300,
-      ),
-    (e: unknown) => e instanceof SealError && /held/.test(e.message),
-  );
-  assert.equal(ran, false, "a 30 s old lock of a live process is still its own");
-
-  const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
-  writeFileSync(`${file}.lock`, String(dead));
+  try {
+    assert.throws(
+      () =>
+        keyLock(
+          file,
+          () => {
+            ran = true;
+          },
+          300,
+        ),
+      (e: unknown) => e instanceof SealError && /held/.test(e.message) && /^retry/.test(e.next),
+    );
+  } finally {
+    await kill(child);
+  }
+  assert.equal(ran, false);
   assert.equal(
-    keyLock(file, () => "ran", 300),
+    keyLock(file, () => "ran", 0),
     "ran",
   );
-  assert.ok(!existsSync(`${file}.lock`));
+});
+
+test("key creation: processes racing on the key lock never both run fn", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "aa-keylock-"));
+  const [file, log, go] = [join(dir, "user", "data-key"), join(dir, "log"), join(dir, "go")];
+  const children = [lockChild("race", file, log, go), lockChild("race", file, log, go)];
+  const runs = children.map(
+    (p) => new Promise((resolve, reject) => p.on("exit", (code) => (code === 0 ? resolve(code) : reject(code)))),
+  );
+  // both are up and polling for go, so they reach the lock within a millisecond or two of each other
+  await Promise.all(children.map(raceReady));
+  writeFileSync(go, "");
+  await Promise.all(runs);
+  const seen = readFileSync(log, "utf8");
+  assert.ok(seen.startsWith("ww"), `both were at the lock before either entered: ${seen}`);
+  assert.equal(seen.slice(2), "+-".repeat(6), "each entry is followed by its exit before the next");
 });
 
 test("key creation: a store shared by every home locks per user, not per home", () => {
@@ -496,21 +649,23 @@ test("key creation: the key used is the one the store returns after the put", ()
   assert.equal(loadSession("site").cookies[0]!.value, SECRET);
 });
 
-test("migration seals a session under its writers' lock: a busy one is left, reported, and sealed by a later run", () => {
+test("migration seals a session under its writers' lock: a busy one is left, reported, and sealed by a later run", async () => {
   mkdirSync(join(home, "sessions"), { recursive: true });
   writeFileSync(sessionFile("busy"), JSON.stringify({ cookies: jar(), values: {} }));
-  writeFileSync(`${sessionFile("busy")}.lock`, ""); // another process is mid-update
+  const other = await holdInChild(sessionFile("busy")); // another process is mid-update
   const store = memoryStore();
   setKeyStore(store);
-  saveSession("other", { cookies: [], values: {} });
-  assert.ok(readFileSync(sessionFile("busy"), "utf8").includes(SECRET), "not written over under another's lock");
-  assert.notEqual(marker().migrated, true, "not recorded as done with a file left");
-  assert.deepEqual(
-    plaintextProblems().map((p) => p.site),
-    ["busy"],
-  );
-
-  rmSync(`${sessionFile("busy")}.lock`);
+  try {
+    saveSession("other", { cookies: [], values: {} });
+    assert.ok(readFileSync(sessionFile("busy"), "utf8").includes(SECRET), "not written over under another's lock");
+    assert.notEqual(marker().migrated, true, "not recorded as done with a file left");
+    assert.deepEqual(
+      plaintextProblems().map((p) => p.site),
+      ["busy"],
+    );
+  } finally {
+    await kill(other);
+  }
   // the same process (a long-lived MCP server) retries on the next status, with the key it has cached
   assert.deepEqual(plaintextProblems(), []);
   assert.ok(isSealedText(readFileSync(sessionFile("busy"), "utf8")));
@@ -584,6 +739,104 @@ test("a downgrade to 0.3.2 refuses a sealed session loudly instead of reading it
   assert.deepEqual(loadSession032(join(home, "json-envelope.json")).cookies, []);
 });
 
+test("a corrupt file's error names the file, not the text it holds", () => {
+  // short enough that the parser's excerpt would quote all of it
+  const text = '{"c":SECRETX}';
+  const file = sessionFile("corrupt");
+  const exact = (e: unknown) =>
+    e instanceof Error &&
+    e.message === `${file} is corrupt (not valid JSON); fix or delete it` &&
+    !e.message.includes("SECRETX");
+  setKeyStore(null); // no key: the file is read as plaintext JSON
+  mkdirSync(join(home, "sessions"), { recursive: true });
+  writeFileSync(file, text);
+  assert.throws(() => loadSession("corrupt"), exact, "the parser's excerpt, which quotes the file, is not passed on");
+  // sealed, with text inside that is not JSON
+  setKeyStore(memoryStore());
+  writeSealed(file, text, "session:corrupt");
+  assert.ok(isSealedText(readFileSync(file, "utf8")));
+  assert.throws(() => loadSession("corrupt"), exact, "nor is the decrypted text's");
+});
+
+test("an envelope's or marker's own fields are described in an error, never quoted", () => {
+  setKeyStore(memoryStore());
+  saveSession("site", { cookies: jar(), values: {} });
+  const file = sessionFile("site");
+  const env = envelope(file);
+  const SENTINEL = "SENTINEL-0123456789";
+  const clean = (e: unknown) => e instanceof SealError && !e.message.includes(SENTINEL) && !e.next.includes(SENTINEL);
+  for (const text of [
+    `${MAGIC}${JSON.stringify({ ...env, sealed: SENTINEL })}`,
+    `${MAGIC}${JSON.stringify({ ...env, alg: SENTINEL })}`,
+    JSON.stringify({ sealed: SENTINEL, cookies: [] }),
+  ]) {
+    writeFileSync(file, text);
+    assert.throws(
+      () => loadSession("site"),
+      (e: unknown) => clean(e) && /integrity check/.test((e as Error).message),
+      text.slice(0, 60),
+    );
+  }
+});
+
+test("a key store a file or the marker names is repeated only when this code knows it, and never decides whether it opens", () => {
+  const NAME = "privatecookietoken";
+  const clean = (e: unknown) =>
+    e instanceof SealError &&
+    !`${e.message} ${e.next}`.includes(NAME) &&
+    /a key from an unrecognized key store|\(an unrecognized key store\)/.test(e.message);
+  setKeyStore(memoryStore());
+  saveSession("site", { cookies: jar(), values: {} });
+  const file = sessionFile("site");
+  const env = envelope(file);
+  writeEnvelope(file, { ...env, key: NAME });
+  assert.equal(loadSession("site").cookies[0]!.value, SECRET, "the right key opens it, whatever the name says");
+
+  setKeyStore(memoryStore()); // another key
+  assert.throws(() => loadSession("site"), clean);
+  process.env.API_ANYTHING_KEY = "some passphrase";
+  assert.throws(
+    () => loadSession("site"),
+    (e: unknown) =>
+      clean(e) &&
+      /unset API_ANYTHING_KEY to read it with a key from an unrecognized key store/.test((e as SealError).next),
+  );
+  delete process.env.API_ANYTHING_KEY;
+
+  // no key here at all: neither the marker's name nor the file's reaches the error, its next or status
+  setKeyStore(null);
+  writeFileSync(join(home, "sealed.json"), JSON.stringify({ v: 1, at: "", key: NAME }));
+  assert.throws(() => loadSession("site"), clean);
+  assert.throws(() => saveSession("other", { cookies: [], values: {} }), clean);
+  const seen = JSON.stringify(status());
+  assert.ok(!seen.includes(NAME), seen);
+  assert.match(seen, /sealed with a key from an unrecognized key store/);
+
+  // a name this code defines is still said
+  writeFileSync(join(home, "sealed.json"), JSON.stringify({ v: 1, at: "", key: "macos-keychain" }));
+  assert.throws(
+    () => saveSession("other", { cookies: [], values: {} }),
+    (e: unknown) =>
+      e instanceof SealError &&
+      /sealed with the macos-keychain key/.test(e.message) &&
+      /the macos-keychain key store/.test(e.next),
+  );
+});
+
+test("a library caller's own key store, whatever its name, seals and opens, and messages name it", () => {
+  setKeyStore({ ...memoryStore(), name: "CustomKeychain" });
+  saveSession("site", { cookies: jar(), values: {} });
+  assert.equal(envelope(sessionFile("site")).key, "CustomKeychain");
+  assert.equal(loadSession("site").cookies[0]!.value, SECRET);
+  assert.deepEqual(sealing(), { sealed: true, key: "CustomKeychain" });
+  process.env.API_ANYTHING_KEY = "some passphrase";
+  assert.throws(
+    () => loadSession("site"),
+    (e: unknown) =>
+      e instanceof SealError && /another key \(CustomKeychain\) than the one in use \(passphrase\)/.test(e.message),
+  );
+});
+
 test("a short GCM tag or a wrong-length IV is refused before decrypting", () => {
   setKeyStore(memoryStore());
   saveSession("site", { cookies: jar(), values: {} });
@@ -637,7 +890,8 @@ test("a missing key-salt.json with passphrase-sealed files is an error, not a ne
     e instanceof SealError &&
     /key-salt\.json is missing/.test(e.message) &&
     /restore the original .*key-salt\.json/.test(e.next) &&
-    /api-anything logout/.test(e.next);
+    /api-anything logout/.test(e.next) &&
+    /results\.json/.test(e.next);
   assert.throws(() => loadSession("site"), missing);
   assert.throws(() => saveSession("other", { cookies: [], values: {} }), missing);
   assert.ok(!existsSync(join(home, "key-salt.json")), "no new salt was made");

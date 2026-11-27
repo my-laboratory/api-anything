@@ -4,10 +4,13 @@
  * process. Produces raw Exchanges for the learner (tier 3 / create / heal) and tier-2 page fetches.
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { isIP } from "node:net";
 import { basename, join } from "node:path";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import type { BrowserContext, Cookie, chromium, Dialog, Frame, Page, Request, Response, Route } from "playwright-core";
 import { botWall } from "./classify.js";
+import { MAX_BODY_BYTES } from "./http.js";
+import { browserProxy, proxied } from "./proxy.js";
 import { SIGN_IN_AUTOCOMPLETE, SIGN_IN_REFUSAL } from "./secrets.js";
 import { home, siteOf, writePrivate } from "./session.js";
 import type { Request as Hop } from "./spec.js";
@@ -244,12 +247,16 @@ export function openBrowser({
   profileDir: string;
   headless?: boolean;
 }): Promise<BrowserContext> {
-  if (users === 0) scheduleIdleClose();
-  if (current && current.profileDir === profileDir && current.headless === headless) return current.ctx;
+  if (current && current.profileDir === profileDir && current.headless === headless) {
+    if (users === 0) scheduleIdleClose();
+    return current.ctx;
+  }
+  clearTimeout(idleTimer);
   const prev = current;
   const ctx = (async () => {
     if (prev) await closeContext(prev.ctx);
     if (headless) headlessUA ??= await headlessUserAgent();
+    const proxy = browserProxy();
     const c = await launch(profileDir, {
       executablePath: browserChoice()?.bin,
       headless,
@@ -259,17 +266,40 @@ export function openBrowser({
       serviceWorkers: "block",
       // Playwright's own SIGTERM handler keeps the process alive; Chrome exits with its pipe anyway.
       handleSIGTERM: false,
+      // API_ANYTHING_PROXY: tiers 2 and 3, learning and `login --window` leave from the address tier 1 uses
+      proxy,
     });
+    if (proxy) await guardCleartext(c);
     c.on("close", () => {
       if (current?.ctx === ctx) current = undefined;
     });
     return c;
   })();
   current = { profileDir, headless, ctx };
-  ctx.catch(() => {
-    if (current?.ctx === ctx) current = undefined;
-  });
+  void ctx.then(
+    () => {
+      if (users === 0 && current?.ctx === ctx) scheduleIdleClose();
+    },
+    () => {
+      if (current?.ctx === ctx) current = undefined;
+    },
+  );
   return ctx;
+}
+
+/**
+ * With a proxy, a plain-http request through it that would carry the profile's cookies is stopped:
+ * the proxy would read them. Registered first, so it runs after every run's own guard has passed the
+ * request on. A redirect's later hops are not routed (Playwright routes a request's first URL only).
+ */
+async function guardCleartext(c: BrowserContext): Promise<void> {
+  await c.route(
+    (u) => u.protocol === "http:" && proxied(u.href),
+    async (route) => {
+      if ((await c.cookies(route.request().url())).length) return route.abort("accessdenied");
+      return route.fallback();
+    },
+  );
 }
 
 async function closeContext(ctx: Promise<BrowserContext>): Promise<void> {
@@ -364,13 +394,47 @@ export async function addCookiesToProfile(cookies: StoredCookie[], profileDir: s
   }
 }
 
-/** Clear one site's cookies from the profile: any host under the registrable domain. */
-export async function clearProfileCookies(site: string, profileDir: string): Promise<void> {
+/**
+ * Clear one site from the profile: the cookies of any host under the registrable domain `site`, then
+ * what its pages stored (localStorage, IndexedDB, caches, service workers) for the https and http
+ * origins of the domain, its www. host, every host those cookies were on, and `origins` under it (a
+ * port is part of an origin, and no cookie names one). Throws when the cookies could not be cleared;
+ * answers whether the storage was.
+ */
+export async function clearProfileSite(site: string, profileDir: string, origins: string[] = []): Promise<boolean> {
   const release = hold();
   try {
     const ctx = await openBrowser({ profileDir });
     const esc = site.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    await ctx.clearCookies({ domain: new RegExp(`(^|\\.)${esc}$`) });
+    const under = new RegExp(`(^|\\.)${esc}$`);
+    const hosts = new Set(
+      isIP(site.replace(/^\[|\]$/g, "")) || site.startsWith("www.") ? [site] : [site, `www.${site}`],
+    );
+    for (const c of await ctx.cookies()) {
+      const host = c.domain.replace(/^\./, "").toLowerCase();
+      if (under.test(host)) hosts.add(host);
+    }
+    await ctx.clearCookies({ domain: under });
+    const all = new Set([...hosts].flatMap((h) => [`https://${h}`, `http://${h}`]));
+    for (const o of origins) {
+      try {
+        const u = new URL(o);
+        if (/^https?:$/.test(u.protocol) && under.test(u.hostname)) all.add(u.origin);
+      } catch {
+        /* no address */
+      }
+    }
+    let page: Page | undefined;
+    try {
+      page = await ctx.newPage();
+      const cdp = await ctx.newCDPSession(page);
+      for (const origin of all) await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      await page?.close().catch(() => {});
+    }
   } finally {
     release();
   }
@@ -435,6 +499,21 @@ const within = <T>(p: Promise<T>, otherwise: T, ms = SEAL_MS): Promise<T> => {
   });
   // cleared when the call settles first: a timer left running keeps the process alive for its 5 s
   return Promise.race([p.catch(() => otherwise), late]).finally(() => clearTimeout(timer));
+};
+
+/**
+ * Whether `p` settled within `ms`; what it throws by then, it throws. One given up on is left to end
+ * unheard: closing its page rejects it, and nothing else would handle that.
+ */
+const inTime = (p: Promise<unknown>, ms: number): Promise<boolean> => {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((r) => {
+    timer = setTimeout(() => {
+      p.catch(() => {});
+      r(false);
+    }, ms);
+  });
+  return Promise.race([p.then(() => true), late]).finally(() => clearTimeout(timer));
 };
 
 /**
@@ -578,9 +657,15 @@ export interface TriggerOptions {
   confirm?: (a: { message: string; origin: string; step: number }) => boolean;
   /** extra wait after the network first goes quiet (default 300) */
   settleMs?: number;
-  /** overall budget; also the per-action Playwright timeout (default 30000) */
+  /** overall budget; also the per-action Playwright timeout (default TRIGGER_BUDGET_MS) */
   timeoutMs?: number;
 }
+
+/**
+ * A run's whole budget: the browser's start, the page's load, a challenge's wait and the steps. The
+ * bundled specs' step waits add up to 7 s at most, and a test holds every one of them to a third of this.
+ */
+export const TRIGGER_BUDGET_MS = 30_000;
 
 /** A page load that treats "this URL is a download" as loaded (the request is still captured). */
 async function goto(page: Page, url: string, referer?: string): Promise<void> {
@@ -638,9 +723,14 @@ function requestBody(req: Request): string | undefined {
   const enc = (req.headers()["content-encoding"] ?? "").toLowerCase();
   const buf = enc ? req.postDataBuffer() : null;
   if (buf) {
+    const bound = { maxOutputLength: MAX_BODY_BYTES };
     try {
       return (
-        enc.includes("gzip") ? gunzipSync(buf) : enc.includes("br") ? brotliDecompressSync(buf) : inflateSync(buf)
+        enc.includes("gzip")
+          ? gunzipSync(buf, bound)
+          : enc.includes("br")
+            ? brotliDecompressSync(buf, bound)
+            : inflateSync(buf, bound)
       ).toString("utf8");
     } catch {
       /* not really encoded: fall through */
@@ -651,7 +741,7 @@ function requestBody(req: Request): string | undefined {
 
 /** Load the trigger in the browser and return every exchange it caused, with bodies and cookies. */
 export async function runTrigger(o: TriggerOptions): Promise<CaptureResult> {
-  const timeout = o.timeoutMs ?? 30_000;
+  const timeout = o.timeoutMs ?? TRIGGER_BUDGET_MS;
   const deadline = Date.now() + timeout;
   const release = hold();
   let ctx: BrowserContext;
@@ -666,11 +756,23 @@ export async function runTrigger(o: TriggerOptions): Promise<CaptureResult> {
     release();
     throw e;
   }
-  page.setDefaultTimeout(timeout);
+  // the run's budget counts from its start: time spent waiting for the profile is not given again
+  page.setDefaultTimeout(Math.max(1, deadline - Date.now()));
 
   const exchanges: Exchange[] = [];
   let acting = false;
-  const intercept = o.intercept;
+  // The guard reads what a page sent, and what it throws on (a body nested too deep to walk) it has
+  // not judged: that request does not leave. Unheard, the throw would reject a route's handler, or
+  // raise in the DevTools listener, and end the process with the request still paused.
+  const intercept =
+    o.intercept &&
+    ((e: Exchange, steps: boolean, via?: Exchange) => {
+      try {
+        return o.intercept!(e, steps, via);
+      } catch {
+        return true;
+      }
+    });
   // Set when the run ends: from then on nothing its pages send may leave.
   let sealed = false;
   /** each guarded page's tap, once attached (undefined when that failed) */
@@ -1053,9 +1155,21 @@ export async function runTrigger(o: TriggerOptions): Promise<CaptureResult> {
     acting = true;
     // steps typed into a challenge interstitial would time out on selectors the real page has
     if (o.steps?.length) await outwait();
+    // The step the time ran out in: the caller is told, since what the rest would have sent is not missing.
+    let cut: number | undefined;
     for (const [i, s] of (o.steps ?? []).entries()) {
-      step = i;
-      await runStep(page, s);
+      // A step gets what is left of the run's budget, not one of its own: a wait is a timer of the
+      // spec's length, and a key press or the look at a field to fill has no timeout at all.
+      const left = deadline - Date.now();
+      if (left > 0) {
+        step = i;
+        page.setDefaultTimeout(left);
+      }
+      // a second more: a step with a timeout of its own (a click whose button is gone) fails with it
+      if (left <= 0 || !(await inTime(runStep(page, s), left + 1000))) {
+        cut = i;
+        break;
+      }
     }
     await waitForData();
     // A JS challenge (AWS WAF, Cloudflare) solves itself and reloads, often after a second or more:
@@ -1095,6 +1209,7 @@ export async function runTrigger(o: TriggerOptions): Promise<CaptureResult> {
       // a copy: what a page shows while the run closes it is not the run's
       ...(dialogs.length ? { dialogs: [...dialogs] } : {}),
       wait,
+      ...(cut === undefined ? {} : { cut }),
     };
   } finally {
     over = true;
@@ -1442,8 +1557,7 @@ export async function pageFetch(o: {
       for (let hops = 0; ; hops++) {
         const { location, ...r } = await fetchHop(hop, hops === 0);
         redirected ||= !!location;
-        if (!location || !o.redirect)
-          return { ...r, ms: Math.round(performance.now() - t0), ...(redirected ? { redirected } : {}) };
+        if (!location || !o.redirect) return { ...r, ms: Math.round(performance.now() - t0), redirected };
         hop = await o.redirect(hop, r.status, location, hops);
       }
     } catch (e) {
@@ -1545,7 +1659,8 @@ async function loginWindow(
   });
   try {
     // A user who clicks away before the page has loaded interrupts this navigation; the window stays theirs.
-    await page.goto(url).catch(() => {});
+    // Enter (or a close) ends the wait even while a slow subresource holds the page's load event.
+    await Promise.race([page.goto(url).catch(() => {}), done]);
     read();
     await done;
     // Enter leaves the window open, so one more read is current (unless the user closes it meanwhile).

@@ -2,12 +2,16 @@
  * Derived slots (DESIGN.md "Request template"): the lookup a call sends before the op's own request
  * at tiers 1 and 2, whose JSON answer holds the value (a slug's numeric id).
  */
+
 import { BudgetSpent } from "./budget.js";
 import { type Class, judge, type Observed } from "./classify.js";
 import { asText, setAt, walk } from "./codec.js";
-import { AddressRefused, RedirectRefused, type SendOptions, type Sent, send } from "./http.js";
+import { DEADLINE, DeadlineExceeded, within } from "./deadline.js";
+import { AddressRefused, ReadWrites, RedirectRefused, type SendOptions, type Sent, send, withCookies } from "./http.js";
+import { CleartextRefused } from "./proxy.js";
 import type { Session } from "./session.js";
 import type { Lookup, Operation, Request } from "./spec.js";
+import type { StoredCookie } from "./types.js";
 import { DERIVED_VALUE, graphqlDocuments, writesGraphql } from "./vet.js";
 
 /** What a lookup that did not answer with its value said; the op's own request was never sent. */
@@ -63,7 +67,7 @@ const pathOf = (url: string) => {
 /**
  * The op with each derived leaf set from its lookup's answer and its derived slots gone, so the rest
  * of the send treats it as any op; the op itself when it has none. `fetchOne` sends a lookup at the
- * call's tier. Throws `LookupFailed`, or `AddressRefused` as the op's own send would.
+ * call's tier. Throws `LookupFailed`, or `AddressRefused` and `ReadWrites` as the op's own send would.
  */
 export async function derive(op: Operation, fetchOne: (lookup: Operation) => Promise<Observed>): Promise<Operation> {
   if (!op.request || !op.slots.some((s) => s.from)) return op;
@@ -80,7 +84,13 @@ export async function derive(op: Operation, fetchOne: (lookup: Operation) => Pro
       try {
         r = await fetchOne(l);
       } catch (e) {
-        if (e instanceof AddressRefused || e instanceof BudgetSpent) throw e;
+        if (
+          e instanceof AddressRefused ||
+          e instanceof BudgetSpent ||
+          e instanceof ReadWrites ||
+          e instanceof CleartextRefused
+        )
+          throw e;
         const reason = `${where}: ${(e as Error).message.split("\n")[0]}`;
         throw new LookupFailed(
           { class: "error", reason, ...(e instanceof RedirectRefused ? {} : { server: true }) },
@@ -89,7 +99,13 @@ export async function derive(op: Operation, fetchOne: (lookup: Operation) => Pro
       }
       answers.set(k, r);
     }
-    const j = judge(l, r);
+    let j: ReturnType<typeof judge>;
+    try {
+      j = within(() => judge(l, r), DEADLINE.read);
+    } catch (e) {
+      if (!(e instanceof DeadlineExceeded)) throw e;
+      throw new LookupFailed({ class: "error", reason: `${where}: the answer was not read: ${e.message}` }, e);
+    }
     const v = j.data;
     if (j.class === "ok" && (v === undefined || v === null || v === "" || typeof v === "object"))
       throw new LookupFailed({ class: "drift", missing: true, reason: `${where}: no value at ${slot.path}` });
@@ -116,13 +132,27 @@ export async function derive(op: Operation, fetchOne: (lookup: Operation) => Pro
   return { ...op, request, slots: op.slots.filter((s) => !s.from) };
 }
 
-/** `send`, each lookup first: sent by `send` too, with the same session and options. */
+/**
+ * `send`, each lookup first: sent by `send` too, with the same options. A cookie a lookup's answer sets
+ * (a rotated session) rides on the requests after it, as in the browser, and goes to the jar with the rest.
+ */
 export async function sendDerived(
   op: Operation,
   args: Record<string, unknown>,
   session: Session,
   opts: SendOptions,
 ): Promise<Sent> {
-  const filled = await derive(op, (l) => send(l, args, session, opts));
-  return send(filled, args, session, opts);
+  let jar = session;
+  const set: StoredCookie[] = [];
+  const filled = await derive(op, async (l) => {
+    const r = await send(l, args, jar, opts);
+    if (r.setCookies?.length) {
+      set.push(...r.setCookies);
+      jar = { ...jar, cookies: withCookies(jar.cookies, r.setCookies) };
+    }
+    return r;
+  });
+  const sent = await send(filled, args, jar, opts);
+  const all = [...set, ...(sent.setCookies ?? [])];
+  return all.length ? { ...sent, setCookies: all } : sent;
 }

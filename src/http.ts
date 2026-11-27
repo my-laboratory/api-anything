@@ -6,11 +6,25 @@ import * as zlib from "node:zlib";
 import type { SendBudget } from "./budget.js";
 import { asText, fillSlotTemplate, setAt, templateRefs, walk } from "./codec.js";
 import { matches } from "./learn.js";
-import { cookieHeaderFor, cookieValue, parseSetCookie, type Session } from "./session.js";
+import { CleartextRefused, refuseCleartext, siteFetch } from "./proxy.js";
+import { cookieHeaderFor, cookieValue, insecureSet, parseSetCookie, type Session } from "./session.js";
 import type { Match, Operation, Param, Request } from "./spec.js";
 import { reserveSend } from "./store.js";
 import type { StoredCookie } from "./types.js";
-import { badAddress } from "./vet.js";
+import { badAddress, graphqlDocuments, writesGraphql } from "./vet.js";
+
+/**
+ * The most of one tier-1 response body read from the network, and the most a zstd body this module
+ * decodes may grow to. A shared spec may point at any public host, so the body is cut off while it
+ * streams, before parsing and extraction see it. Decoding and parsing what is kept still allocate
+ * more than this. 32 MiB is far above any page or JSON answer the bundled operations read.
+ */
+export const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+/** A response body past `MAX_BODY_BYTES`: the site gives the same answer again, so no retry or tier helps. */
+export class BodyTooLarge extends Error {}
+
+const CAP = `${MAX_BODY_BYTES / 1024 / 1024} MiB`;
 
 export interface Sent {
   status: number;
@@ -19,10 +33,23 @@ export interface Sent {
   /** final URL after redirects */
   url: string;
   ms: number;
-  /** the first answer was a redirect: the server took the request (a write's POST ran) */
+  /** the first answer was a redirect: the server took the request (a write's POST ran); false when it was not */
   redirected?: boolean;
   /** cookies the answers set (every hop), for the jar */
   setCookies?: StoredCookie[];
+}
+
+/** `jar` with each of `set` in place of the cookie of its name, domain and path, as a browser keeps them. */
+export function withCookies(jar: StoredCookie[], set: StoredCookie[]): StoredCookie[] {
+  let out = jar;
+  for (const c of set)
+    out = [
+      ...out.filter(
+        (x) => !(x.name === c.name && x.domain.toLowerCase() === c.domain.toLowerCase() && x.path === c.path),
+      ),
+      c,
+    ];
+  return out;
 }
 
 export interface SendOptions {
@@ -196,9 +223,29 @@ function transform(v: string, t: "strip-quotes" | "url-decode" | undefined): str
 export const holdsRef = (s: Operation["slots"][number]) =>
   !!s.ref || (s.template !== undefined && templateRefs(s.template).length > 0);
 
+const slotRefs = (op: Pick<Operation, "slots">) =>
+  op.slots.flatMap((s) => [...(s.ref ? [s.ref] : []), ...templateRefs(s.template ?? "")]);
+
+/**
+ * The cookies `buildRequest` puts into `op`'s request through a `cookie:` ref, each with its value.
+ * One can be a host-only cookie of another host of the site (`cookieValue`), which the request's
+ * Cookie header never carries. Throws for a request address that is no URL.
+ */
+export function filledCookies(op: Pick<Operation, "request" | "slots">, session: Session): [string, string][] {
+  const names = new Set(
+    slotRefs(op)
+      .filter((r) => r.startsWith("cookie:"))
+      .map((r) => r.slice("cookie:".length)),
+  );
+  return [...names].flatMap((name): [string, string][] => {
+    const value = cookieValue(session.cookies, name, op.request?.url ?? "");
+    return value ? [[name, value]] : [];
+  });
+}
+
 /** The names of the stored, non-empty session values `buildRequest` puts into `op`'s request. */
 export function filledValues(op: Pick<Operation, "request" | "slots">, session: Session): string[] {
-  const refs = op.slots.flatMap((s) => [...(s.ref ? [s.ref] : []), ...templateRefs(s.template ?? "")]);
+  const refs = slotRefs(op);
   const filled = (ref: string) => {
     try {
       return !!resolveRef(ref, session, op.request?.url ?? "");
@@ -335,7 +382,36 @@ export function buildRequest(op: Operation, args: Record<string, unknown>, sessi
   if (cookie) req.headers.cookie = cookie;
   // fetch would refuse it quoting the value, which may be a session's: name the header only
   for (const [k, h] of Object.entries(req.headers)) if (/[\r\n\0]/.test(h)) throw new BadHeader(k);
+  // The spec's rules see only the stored document: an arg, a default or a slot template must not make a
+  // read a mutation, as a looked-up value must not (lookup.ts `derive`).
+  if (op.readOnly && graphqlDocuments(req).some((d) => writesGraphql(d) && OPERATION.test(d)))
+    throw new ReadWrites(op.name);
   return req;
+}
+
+// What GraphQL ignores between tokens: whitespace (a BOM too), commas, and comments. A comment is
+// taken whole to its line's end, so a run of `#` has one reading and a long one cannot stall the match.
+const IGNORED = "(?:[\\s,]|#[^\\n\\r]*(?=[\\n\\r]|$))*";
+/**
+ * How the grammar opens a mutation or subscription: the keyword, at most one name, then its
+ * variables `(`, a directive `@` or its selection `{`. `writesGraphql` finds the keyword leading a
+ * top-level definition whatever stands between it and the `{`, which a search phrase filled into a
+ * `query` field can do ("mutation testing tools {2024}"); no GraphQL parser reads that as an
+ * operation, so only text of this shape is refused.
+ */
+const OPERATION = new RegExp(`(?<!\\w)(?:mutation|subscription)${IGNORED}(?:[A-Za-z_]\\w*${IGNORED})?[{(@]`);
+
+/**
+ * A read whose filled request is a GraphQL mutation or subscription: a read never sends one, so none
+ * was sent. The test is the document's shape (`writesGraphql`, `OPERATION`), which text typed into a search box
+ * can have too, so the reason says what was read and what to change; it repeats no arg.
+ */
+export class ReadWrites extends Error {
+  constructor(name: string) {
+    super(
+      `${name} is a read, and with these args its filled request reads as a GraphQL mutation or subscription (its query text holds an operation that opens with that keyword and a "{"); a read never sends one: nothing was sent. If that was search text and not a document, rephrase it without the braces`,
+    );
+  }
 }
 
 /** A filled header whose value holds a line break or a NUL: no request can carry it, so none was sent. */
@@ -497,6 +573,25 @@ export function nextHop(
   return { url: next.href, method, headers, body };
 }
 
+/**
+ * `refuseCleartext` for a redirect's next hop: the request before it was sent (a write's POST ran),
+ * so the refusal is the redirect's, as any other hop the policy does not take.
+ */
+export function refuseCleartextHop(url: string, carries: boolean, status: number): void {
+  try {
+    refuseCleartext(url, carries);
+  } catch (e) {
+    if (!(e instanceof CleartextRefused)) throw e;
+    throw new RedirectRefused(`not following the HTTP ${status} redirect to ${new URL(url).origin}: ${e.message}`);
+  }
+}
+
+/** Whether a request of `op` built from `session` holds one of its values: a `cookie:` or `session:` ref that resolves. */
+export function carriesSessionRefs(op: Operation, session: Session): boolean {
+  const held = session.cookies.length > 0 || Object.keys(session.values ?? {}).length > 0;
+  return held && op.slots.some((s) => s.ref || (s.template !== undefined && templateRefs(s.template).length > 0));
+}
+
 /** Send the filled template. Redirects are followed by hand, each hop decided by `nextHop`. */
 export async function send(
   op: Operation,
@@ -515,20 +610,18 @@ export async function send(
   let jar = session.cookies;
   const setCookies: StoredCookie[] = [];
   let redirected: boolean | undefined;
+  const refs = carriesSessionRefs(op, session);
+  refuseCleartext(hop.url, refs || !!hop.headers.cookie);
   try {
     for (let hops = 0; ; hops++) {
       const { url, ...init } = hop;
-      const res = await (opts.fetchImpl ?? fetch)(url, { ...init, redirect: "manual", signal });
+      const res = await (opts.fetchImpl ?? siteFetch)(url, { ...init, redirect: "manual", signal });
       for (const line of res.headers.getSetCookie?.() ?? []) {
         const c = parseSetCookie(line, url);
-        if (!c) continue;
+        // a plain-http answer is whatever the network returned: it cannot touch a Secure cookie
+        if (!c || insecureSet(jar, c, url)) continue;
         setCookies.push(c);
-        jar = [
-          ...jar.filter(
-            (x) => !(x.name === c.name && x.domain.toLowerCase() === c.domain.toLowerCase() && x.path === c.path),
-          ),
-          c,
-        ];
+        jar = withCookies(jar, [c]);
       }
       const location = res.headers.get("location");
       redirected ??= REDIRECT.has(res.status) && !!location;
@@ -540,17 +633,19 @@ export async function send(
         const { cookie: _sent, ...headers } = hop.headers;
         const cookie = cookieHeaderFor(jar, hop.url);
         hop.headers = cookie ? { ...headers, cookie } : headers;
+        refuseCleartextHop(hop.url, refs || !!cookie, res.status);
         continue;
       }
-      const raw = unzstd(new Uint8Array(await res.arrayBuffer()), res.headers.get("content-encoding"));
-      const text = decodeBody(raw, res.headers.get("content-type") ?? "");
+      const raw = await readCappedBody(res);
+      const text = decodeBody(unzstd(raw, res.headers.get("content-encoding")), res.headers.get("content-type") ?? "");
       return {
         status: res.status,
         headers: Object.fromEntries(res.headers),
         body: text,
         url: res.url || url,
         ms: Math.round(performance.now() - t0),
-        ...(redirected ? { redirected } : {}),
+        // every hop is taken here, so whether one was is known: false lets a login path asked for stand
+        redirected: !!redirected,
         ...(setCookies.length ? { setCookies } : {}),
       };
     }
@@ -567,13 +662,55 @@ export async function send(
 }
 
 /**
+ * The body, refused once it passes `MAX_BODY_BYTES`: a declared length is checked before any of it is
+ * read, and a streamed body stops at the cap. This is a byte bound, not a time one: the request's
+ * timeout does not limit how much a host can send.
+ */
+async function readCappedBody(res: Response): Promise<Uint8Array> {
+  const over = (bytes: number) =>
+    new BodyTooLarge(
+      `the response is ${bytes} bytes, over the ${CAP} cap on a response; refused before reading it all`,
+    );
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    // unread, the body would hold the connection open until the request's timeout
+    await res.body?.cancel().catch(() => {});
+    throw over(declared);
+  }
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel();
+      throw over(total);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
  * Node 22's fetch hands back a zstd body still compressed (24 and later decode it). Decode it here
- * when that happened; zlib has zstd from 22.15, before that the body stays as it came.
+ * when that happened; zlib has zstd from 22.15, before that the body stays as it came. The output is
+ * bounded too: a few KB of zstd expand to gigabytes.
  */
 function unzstd(buf: Uint8Array, encoding: string | null): Uint8Array {
   const compressed = buf[0] === 0x28 && buf[1] === 0xb5 && buf[2] === 0x2f && buf[3] === 0xfd;
   if (!compressed || !/\bzstd\b/i.test(encoding ?? "")) return buf;
-  return zlib.zstdDecompressSync?.(buf) ?? buf;
+  try {
+    return zlib.zstdDecompressSync?.(buf, { maxOutputLength: MAX_BODY_BYTES }) ?? buf;
+  } catch (e) {
+    if ((e as { code?: string }).code === "ERR_BUFFER_TOO_LARGE")
+      throw new BodyTooLarge(
+        `the response is ${buf.byteLength} bytes of zstd that decode to over the ${CAP} cap on a response; refused`,
+      );
+    throw e;
+  }
 }
 
 /** Decode with the declared charset (header, else an HTML <meta>), else UTF-8. A BOM is dropped. */

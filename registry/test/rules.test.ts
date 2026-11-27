@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { prefixOf } from "../src/auth.js";
+import { prefixOf, subscriberOf } from "../src/auth.js";
 import { byRank, degraded, type Facts, nextStatus, promoted, thresholds, toArchive } from "../src/rules.js";
 
 const t = thresholds({});
 const facts = (f: Partial<Facts> = {}): Facts => ({
   okKeys: 0,
   okNetworks: 0,
-  wrongKeys: 0,
+  wrongNetworks: 0,
   heal: false,
   latest: [],
   failedNetworks: 3,
@@ -20,6 +20,8 @@ test("thresholds default to docs/REGISTRY.md and read env vars", () => {
   assert.equal(t.promoteNetworks, 2);
   assert.equal(t.promoteHealKeys, 1);
   assert.equal(t.recentDays, 30);
+  assert.equal(t.demandPerHour, 20);
+  assert.equal(t.demandPerHourAll, 1000);
   assert.equal(thresholds({ PROMOTE_KEYS: "5", PROMOTE_NETWORKS: "x" }).promoteKeys, 5);
   assert.equal(thresholds({ PROMOTE_NETWORKS: "x" }).promoteNetworks, 2);
 });
@@ -34,8 +36,8 @@ test("promotion, a heal, and wrong outweighing oks", () => {
   assert.equal(promoted(facts({ okKeys: 2, okNetworks: 2, heal: true }), strict), true);
   assert.equal(promoted(facts({ okKeys: 2, okNetworks: 2 }), strict), false);
   assert.equal(promoted(facts({ okKeys: 5, okNetworks: 1, heal: true }), strict), false);
-  assert.equal(promoted(facts({ okKeys: 3, okNetworks: 3, wrongKeys: 1 }), t), false);
-  assert.equal(promoted(facts({ okKeys: 4, okNetworks: 2, wrongKeys: 1 }), t), true);
+  assert.equal(promoted(facts({ okKeys: 3, okNetworks: 3, wrongNetworks: 1 }), t), false);
+  assert.equal(promoted(facts({ okKeys: 4, okNetworks: 2, wrongNetworks: 1 }), t), true);
 });
 
 test("degradation needs more than half failing, at least 3 installs, on at least 3 networks", () => {
@@ -106,6 +108,15 @@ test("an IP's network is its /24 or /32", () => {
   assert.equal(prefixOf("2001:db8:1::1"), "2001:db8");
   assert.equal(prefixOf("2001:db9::1"), "2001:db9");
   assert.equal(prefixOf(""), "unknown");
+});
+
+test("a searcher is its IPv4 address or its IPv6 /48", () => {
+  assert.equal(subscriberOf("203.0.113.9"), "203.0.113.9");
+  assert.equal(subscriberOf("::ffff:203.0.113.9"), "203.0.113.9");
+  assert.equal(subscriberOf("2001:db8:abcd:12::1"), "2001:db8:abcd::/48");
+  assert.equal(subscriberOf("2001:0DB8:ABCD:ffff:1:2:3:4"), "2001:db8:abcd::/48");
+  assert.equal(subscriberOf("2001:db8::1"), "2001:db8:0::/48");
+  assert.equal(subscriberOf(""), "unknown");
 });
 
 test("archive: stale candidates and degraded versions, and a degraded one a newer live version replaced; never a live one", () => {

@@ -1,22 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
+import { LockBusy, lockPath } from "../src/lock.js";
 import {
   cookieHeaderFor,
   cookieValue,
   home,
+  insecureSet,
   loadSession,
   loggedIn,
   mergeCapture,
   parseCookieHeader,
+  parseSetCookie,
   renewedSignIn,
   safeName,
   saveSession,
   signInCookies,
+  tryLock,
+  withLock,
 } from "../src/session.js";
+import { openReadWrite } from "../src/sqlite.js";
 import type { StoredCookie } from "../src/types.js";
+import { holdInChild, kill, killLater } from "./fixture/locks.js";
 
 const X = "https://x.com/i/api/graphql/ID/UserByScreenName";
 const c = (name: string, value: string, domain: string, extra: Partial<StoredCookie> = {}): StoredCookie => ({
@@ -212,6 +219,37 @@ test("session store: API_ANYTHING_HOME override, 0700 dirs, 0600 files, merge by
   assert.throws(() => safeName("a/b"));
 });
 
+test("a plain-http answer sets nothing over a Secure cookie; https and loopback do", () => {
+  const set = (line: string, url: string) => parseSetCookie(line, url)!;
+  const jar = [c("sid", "USER", ".shop.example", { secure: true }), c("theme", "dark", ".shop.example")];
+  const http = "http://old.shop.example/landing";
+  // the same name as a Secure cookie, for a domain above, below or equal to its own, whatever the path
+  assert.equal(insecureSet(jar, set("sid=P; Domain=shop.example", http), http), true);
+  assert.equal(insecureSet(jar, set("sid=P", http), http), true);
+  assert.equal(insecureSet(jar, set("sid=P; Path=/api/deep", http), http), true);
+  assert.equal(insecureSet(jar, set("sid=; Domain=shop.example; Max-Age=0", http), http), true);
+  const hostOnly = [c("sid", "USER", "www.shop.example", { secure: true })];
+  assert.equal(insecureSet(hostOnly, set("sid=P; Domain=shop.example", http), http), true);
+  // a Secure attribute, or a name that promises one
+  assert.equal(insecureSet([], set("tok=P; Secure", http), http), true);
+  assert.equal(insecureSet([], set("__Secure-tok=P", http), http), true);
+  assert.equal(insecureSet([], set("__Host-tok=P", http), http), true);
+  // not: another name, a cookie that is not Secure, a Secure one that expired, another branch of the site
+  assert.equal(insecureSet(jar, set("step=1", http), http), false);
+  assert.equal(insecureSet(jar, set("theme=light; Domain=shop.example", http), http), false);
+  const gone = [c("sid", "USER", ".shop.example", { secure: true, expires: 1 })];
+  assert.equal(insecureSet(gone, set("sid=P; Domain=shop.example", http), http), false);
+  const sibling = [c("sid", "USER", "www.shop.example", { secure: true })];
+  assert.equal(insecureSet(sibling, set("sid=P", http), http), false);
+  // https, and loopback as `cookiesFor` counts it
+  const https = "https://old.shop.example/landing";
+  assert.equal(insecureSet(jar, set("sid=P; Domain=shop.example", https), https), false);
+  for (const local of ["http://localhost:8080/a", "http://127.0.0.1:8080/a"]) {
+    const mine = [c("sid", "USER", new URL(local).hostname, { secure: true })];
+    assert.equal(insecureSet(mine, set("sid=ROTATED; Secure", local), local), false, local);
+  }
+});
+
 test("cookieValue never hands a cookie to another site, nor a Secure one over http", () => {
   const bank = [c("sid", "SECURE-ONLY-SESSION", ".bank.test", { secure: true, httpOnly: true })];
   assert.equal(cookieValue(bank, "sid", "http://evil.test/"), undefined);
@@ -244,4 +282,121 @@ test("an operation's origins count as the site's own for its learn's write only,
   assert.deepEqual(loadSession("p").origins, ["https://private-value.test"]);
   mergeCapture("p", [c("lu", "rotated", "private-value.test")]);
   assert.deepEqual(loadSession("p").kinds, { "one/host": "setting" });
+});
+
+test("saved operation trigger pages preserve setting classifications across recordOrigins and later writes", async () => {
+  const { recordOrigins } = await import("../src/session.js");
+  process.env.API_ANYTHING_HOME = mkdtempSync(join(tmpdir(), "api-anything-pages-"));
+  const page = "https://shop.test/category/televisions/";
+  const urls = ["https://shop.test/api?category=televisions", page];
+  const setting = { from: page, values: { "one/category": "televisions" } };
+
+  // Unsaved learn: the trigger page URL cookie does not promote the setting during its own write,
+  // while a subsequent write rotating the cookie without saving the operation still protects it.
+  mergeCapture("unsaved-page", [c("_last_url", encodeURIComponent(page), "shop.test")], setting, {
+    settings: ["one/category"],
+    urls,
+    pages: [page],
+  });
+  assert.deepEqual(loadSession("unsaved-page").kinds, { "one/category": "setting" });
+  assert.equal(loadSession("unsaved-page").pages, undefined);
+  mergeCapture("unsaved-page", [c("_last_url", "rotated", "shop.test")], setting, {
+    settings: ["one/category"],
+    urls,
+    pages: [page],
+  });
+  assert.deepEqual(loadSession("unsaved-page").kinds, { "one/category": "credential" });
+
+  // Saved operation: recordOrigins persists Session.pages, keeping the setting exempt across
+  // recordOrigins itself and subsequent captures/cookie rotations.
+  mergeCapture("saved-page", [c("_last_url", encodeURIComponent(page), "shop.test")], setting, {
+    settings: ["one/category"],
+    urls,
+    pages: [page],
+  });
+  recordOrigins("saved-page", urls, [page]);
+  assert.deepEqual(loadSession("saved-page").pages, [page]);
+  assert.deepEqual(loadSession("saved-page").kinds, { "one/category": "setting" });
+  mergeCapture("saved-page", [c("_last_url", "rotated", "shop.test")]);
+  assert.deepEqual(loadSession("saved-page").kinds, { "one/category": "setting" });
+});
+
+test("withLock: another live process's lock blocks it, it throws LockBusy without running fn, and the holder's death frees it at once", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "aa-lock-")), "state.json");
+  const child = await holdInChild(file);
+  try {
+    let ran = false;
+    assert.throws(
+      () =>
+        withLock(
+          file,
+          () => {
+            ran = true;
+          },
+          200,
+        ),
+      (e: unknown) => e instanceof LockBusy && e.message.includes(file) && /^retry/.test(e.next),
+    );
+    assert.equal(ran, false, "no unlocked fallback");
+    assert.equal(
+      tryLock(file, () => "ran", 100),
+      undefined,
+    );
+  } finally {
+    await kill(child);
+  }
+  assert.deepEqual(
+    tryLock(file, () => "ran", 0),
+    { value: "ran" },
+    "a killed holder's lock is free with no wait: no age, no pid",
+  );
+  // a lock file only, 0600, and no journal beside it
+  assert.deepEqual(readdirSync(dirname(file)), [basename(lockPath(file))]);
+  assert.equal(statSync(lockPath(file)).mode & 0o777, 0o600);
+});
+
+test("withLock: a waiter gets the lock the moment its holder is killed", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "aa-lock-")), "pace.json");
+  const child = await holdInChild(file);
+  const killer = killLater(child.pid!, 300);
+  const t = Date.now();
+  try {
+    assert.equal(
+      withLock(file, () => "ran", 10_000),
+      "ran",
+    );
+    assert.ok(Date.now() - t < 5000, `${Date.now() - t} ms`);
+  } finally {
+    await kill(child);
+    killer.kill();
+  }
+});
+
+test("withLock: re-entrant in one process, released when fn throws, and connections in one process exclude each other", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "aa-lock-")), "writes.json");
+  assert.equal(
+    withLock(file, () => withLock(file, () => tryLock(file, () => "inner", 0)?.value)),
+    "inner",
+  );
+  assert.throws(() =>
+    withLock(file, () => {
+      throw new Error("boom");
+    }),
+  );
+  // a lock left held by the throw would make this connection busy
+  assert.deepEqual(
+    tryLock(file, () => 1, 0),
+    { value: 1 },
+  );
+  const a = openReadWrite(lockPath(file));
+  const b = openReadWrite(lockPath(file));
+  try {
+    a.exec("BEGIN EXCLUSIVE");
+    assert.throws(() => b.exec("BEGIN EXCLUSIVE"), /database is locked/);
+  } finally {
+    a.close();
+    b.close();
+  }
+  // and another process can take it once this one let go
+  await kill(await holdInChild(file));
 });

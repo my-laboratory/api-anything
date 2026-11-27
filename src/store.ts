@@ -22,18 +22,21 @@ import { fileURLToPath } from "node:url";
 import { BudgetSpent, HOUR_MS, limited, overBudget, type Pace, type SendBudget } from "./budget.js";
 import { pickedShape } from "./classify.js";
 import { type Leaf, setAt, walk } from "./codec.js";
+import { LockBusy } from "./lock.js";
 import {
   besideOrigins,
+  borderlineCredentials,
   credentialsOf,
   ipIn,
   leafName,
   literalCredentials,
+  opPages,
   opUrls,
   redact,
   scanSecrets,
   signInFills,
 } from "./secrets.js";
-import { ensureDir, home, loadSession, readJson, safeName, withLock, writePrivate } from "./session.js";
+import { corruptFile, ensureDir, home, loadSession, readJson, safeName, withLock, writePrivate } from "./session.js";
 import { MAX_PER_HOUR, type Operation, parseSite, type Request, type Site } from "./spec.js";
 import { vetShared } from "./vet.js";
 
@@ -67,9 +70,16 @@ export function loadSite(name: string, directory = bundledDir()): Resolved | und
   for (const [dir, source] of specDirs(directory)) {
     const path = join(dir, file);
     if (!existsSync(path)) continue;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(path, "utf8"));
+    } catch (e) {
+      if (e instanceof SyntaxError) throw corruptFile(path);
+      throw new Error(`${path}: ${(e as Error).message}`);
+    }
     try {
       // The file name is the site's address; saving under a different inner name would overwrite another site.
-      const site = { ...parseSite(JSON.parse(readFileSync(path, "utf8"))), name };
+      const site = { ...parseSite(raw), name };
       // someone else's spec, pulled or a heal's copy of one, meets the rules of today, not of its pull
       // pull writes the record with every spec, so one without it is no spec pull wrote
       if (source === "registry" && !site.shared) throw new Error("a pulled spec without its record; pull it again");
@@ -366,12 +376,19 @@ const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 
 /**
+ * The send slot's lock stayed busy (`reserveSend`): thrown before the request it would pace, so nothing
+ * was sent. Any other `LockBusy` during a call may come after a send.
+ */
+export class SendSlotBusy extends LockBusy {}
+
+/**
  * Reserve the next moment a request may go to `site`, and move the site's slot on by the interval
  * ±`PACE_JITTER`. Under a `budget` the same step checks it (throwing `BudgetSpent`, reserving
  * nothing) and counts the send when the budget caps the hour, so two callers can never both take the
  * last request of an hour. The slots are kept in pace.json and the counts in sends.json, both under
  * pace.json's lock, so separate processes (a CLI loop, agents in parallel) queue up too; a home that
- * cannot be written paces and counts this process only.
+ * cannot be written paces and counts this process only. A lock another process kept for the whole
+ * wait throws `SendSlotBusy`, reserving nothing: counting this process alone there would let both send.
  */
 export function reserveSend(site: string, intervalMs: number, now = Date.now(), budget?: SendBudget): number {
   const gap = Math.round(intervalMs * (1 - PACE_JITTER + Math.random() * 2 * PACE_JITTER));
@@ -414,6 +431,7 @@ export function reserveSend(site: string, intervalMs: number, now = Date.now(), 
     });
   } catch (e) {
     if (e instanceof BudgetSpent) throw e;
+    if (e instanceof LockBusy) throw new SendSlotBusy(e.file, e.waitMs);
     const at = take(ownSlots.get(site) ?? 0, lastHour(ownSends.get(site), now));
     ownSlots.set(site, at + gap);
     if (counts) ownSends.set(site, [...lastHour(ownSends.get(site), now), at].slice(-MAX_PER_HOUR));
@@ -696,11 +714,11 @@ export const unconfirmedWrite = (r: WriteRecord) =>
  * A shareable copy: example values stripped from the stored request (param slots become `{name}`,
  * or null in a typed JSON leaf) and from params (unless `keepExamples`: a human confirmed they
  * are public), response shapes dropped (their keys can be user data), then scanned against this
- * machine's live session.
+ * machine's live session. `strict` adds what `borderlineCredentials` reports to the warnings.
  */
 export function exportSite(
   name: string,
-  o: { keepExamples?: boolean } = {},
+  o: { keepExamples?: boolean; strict?: boolean } = {},
 ): { spec: Site; secrets: string[]; warnings: string[] } {
   const r = loadSite(name);
   if (!r) throw new Error(`no site "${name}"`);
@@ -710,6 +728,8 @@ export function exportSite(
   for (const op of spec.operations) {
     delete op.learnedAt;
     delete op.version;
+    // how this machine learned it; whoever pulls the op runs it under the shared rules anyway
+    delete op.publicOnly;
   }
   const allowed = new Set<string>();
   const named: [string, string][] = [];
@@ -775,8 +795,12 @@ export function exportSite(
       named.push([`$.operations[${i}].trigger.steps`, `$.operations[${i}].trigger ${fill}`]);
   });
   const own = [spec.baseUrl, ...spec.operations.flatMap(opUrls)];
-  const scan = scanSecrets(spec, credentialsOf(besideOrigins(loadSession(name), own)), allowed);
+  const session = loadSession(name);
+  const pages = [...r.site.operations.flatMap((op) => opPages(op)), ...(session.pages ?? [])];
+  const live = credentialsOf(besideOrigins(session, own, pages));
+  const scan = scanSecrets(spec, live, allowed);
+  const borderline = o.strict ? borderlineCredentials(spec, live) : [];
   // one finding per place: the exact live hit already names it
   const more = named.filter(([p]) => !scan.secrets.some((s) => s.startsWith(`${p} `))).map(([, why]) => why);
-  return { spec, secrets: [...scan.secrets, ...more], warnings: [...scan.warnings, ...ips] };
+  return { spec, secrets: [...scan.secrets, ...more], warnings: [...scan.warnings, ...ips, ...borderline] };
 }

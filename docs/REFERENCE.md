@@ -83,8 +83,12 @@ Each search op, and each op in `pull <site>` output, separates evidence:
 
 An installed copy keeps its params and descriptions without losing the registry's health. Health
 describes the registry version, which may differ from the local one. An unreachable registry leaves
-local matches with `registryError` and unknown registry health. No probes run, and no tier or latency
-is inferred: the Worker does not store aggregates for them. In local-only mode (`setup --local-only`,
+local matches with `registryError` and unknown registry health; a registry that rate-limited the
+search adds `retryAfterMs`, the wait before searching again. No probes run, and no tier or latency
+is inferred: the Worker does not store aggregates for them. The registry is sent plain words and
+public domains only (see "What leaves your machine"): when part of the query was not sent, or the
+registry was not asked because none of it could be, the answer has a `notSent` note saying so, and
+its registry matches answer only what was sent. In local-only mode (`setup --local-only`,
 or `API_ANYTHING_LOCAL_ONLY=1`) the registry is never asked: search answers from this machine's specs
 with a `localOnly` note saying so, and `pull`, `publish` and a call of a site this machine lacks say
 it is local-only and how to turn that off.
@@ -314,6 +318,25 @@ Transport tiers, cheapest first. The lowest tier that worked is remembered for e
 | 2 | `fetch()` inside a real Chrome page on the site | tier 1 is `blocked` |
 | 3 | run the trigger in Chrome and read the site's own response | per-request signatures, a failed heal (reads only) |
 
+### Through an outbound proxy
+
+New in 0.5.0. **0.4.0 and earlier ignore `API_ANYTHING_PROXY` and
+`API_ANYTHING_NO_PROXY` and connect directly**, exposing your own IP. Check `api-anything --version`.
+
+On a network that requires a proxy, or for `serve` behind an egress gateway, set:
+
+```sh
+export API_ANYTHING_PROXY=http://user:pass@proxy.internal:3128   # http:// or https://
+export API_ANYTHING_NO_PROXY=intranet.example.com,10.0.0.5        # optional; a name covers its subdomains
+```
+
+Every tier goes through it: tier 1, the browser tiers, learning and `login --window`. Registry
+traffic (`pull`, `search`, sharing) goes direct, and `HTTPS_PROXY`/`NO_PROXY` are not read, so a
+proxy you set for other tools changes nothing here. Loopback always goes direct. A site served over
+plain `http://` is refused through the proxy when the call would carry your session, since the
+proxy could read its cookies; add the host to `API_ANYTHING_NO_PROXY` to call it directly. A proxy
+does not get a call past a bot wall: a site that blocks you still answers `blocked`.
+
 ### Health: `api-anything status [site]`
 
 An op can keep working and still be in trouble: an escalation to tier 3 is remembered for good, so
@@ -332,11 +355,16 @@ nothing and needs no browser. Output is one line of JSON:
   lower, than the 6 days before (3 calls in each window at least);
 - `problems`, each `{site, op, problem, detail, next}`: `cooling`, `stale`, `escalated` (a read
   remembered above its own tier; `next` calls it once with `--max-tier` at that tier, and an
-  answer there forgets the escalation), `degraded`, `failing` (the last call failed for a reason
+  answer there forgets the escalation. A call whose remembered tier fails also tries the op's own
+  tier once by itself; the command spells a stored example only when every
+  character of it is one no shell reads, and leaves `<param>` for you to fill otherwise), `degraded`, `failing` (the last call failed for a reason
   other than its args), `verify` (the last verify on this version failed), `write` (a write may
   have gone through), `plaintext` (a session file is stored unsealed because no key is available,
   a session or capture written before sealing is not sealed yet, or the key fails, such as a wrong
-  `API_ANYTHING_KEY`). `next` is phrased as a call's `next`;
+  `API_ANYTHING_KEY`), `settings` (`settings.json` cannot be read, so this install is local-only until
+  it is fixed or replaced), `login` (the site's session has no browser sign-in on record while one
+  for its host is saved under the host's name, from a login run before the site was added: `next`
+  names the login that records it for the site). `next` is phrased as a call's `next`;
 - `storage`: whether session and capture files are sealed here, `{sealed: true, key}` with the key's
   source, or `{sealed: false, why, chosen}`. Finding out may create the key in the OS store, as the
   first save would.
@@ -386,6 +414,11 @@ api-anything login linkedin.com
 ```
 
 The target can be a site name (`linkedin`), a domain (`linkedin.com`, `www.linkedin.com`) or a URL.
+(Calling through `API_ANYTHING_PROXY`? [Proxy support](#through-an-outbound-proxy) is new in 0.5.0;
+0.4.0 and earlier ignore the variables and connect directly. Check `api-anything --version`.
+Imported cookies came from your own address, and some sites
+bind a session to it, so a proxied call may answer `auth`. `login <site> --window` signs in through
+the proxy instead.)
 By default this **imports** the site's cookies from your everyday browser — you are almost always
 already signed in there, so there is no password to type and no 2FA or captcha to redo. It prints
 the browser profile it used, with the profile's display name and Google account, and the cookie
@@ -459,19 +492,30 @@ go — avoid heavy automated traffic on it. Other ways in:
   the second factor is done. It counts only if a login cookie appeared or changed while it was open;
   otherwise `login` answers `ok: false`, says why, and keeps the session you had.
 - `--cookies <file>` imports a `cookies.txt` (Netscape) or JSON export, for servers/CI with no browser.
-- `api-anything logout <site>` deletes the stored session (it needs no key, so it also resets a sealed
-  session whose key is lost).
+- `api-anything logout <site|url>` takes what `login` takes and names the site it logged out. It
+  deletes the stored session (it needs no key, so it also resets a sealed session whose key is lost),
+  every saved capture (each is a copy of its run's cookies, so an `add --from <id>` or a `learn_site`
+  from an older id then says `no capture`), and the site's cookies in api-anything's browser profile.
+  When the profile could not be cleared, because another api-anything process holds it, no browser
+  is found where you ran it, or the site's domain is not known (its spec cannot be read and its name
+  is no domain), it answers `ok: false` with `profile: "kept"` and what to do: the profile may still
+  hold the site's cookies. `profile: "cleared"` means the cookies and what the site's pages stored in
+  the profile (localStorage, IndexedDB) for its domain's hosts and its spec's addresses.
+  `profile: "cookies-cleared"` means the storage could not be cleared, and a browser run can read a
+  token kept there back into a session. To remove everything, close every api-anything process and
+  delete the `profile` folder in api-anything's home: its browser is then signed out of every site.
+  A name that is no site, session or domain is an error.
 
 **How the session is stored.** The session file (`~/.api-anything/sessions/<site>.json`),
-captures and the answers kept for `--max-age` and `--changes` (`snapshots/`) are sealed with AES-256-GCM, so a backup, a synced folder or a copied home does not carry
+captures and the answers kept for `--max-age` and `--changes` (`snapshots/`) or for `result` (`results.json`) are sealed with AES-256-GCM, so a backup, a synced folder or a copied home does not carry
 your logins. The key is made on first use and kept in the macOS Keychain (item `api-anything`,
 created by `security`, so reading it shows no dialog), the Secret Service on Linux (`secret-tool`),
 or DPAPI on Windows. On a machine with none of those, such as a container or CI, set
 `API_ANYTHING_KEY` to a passphrase; it overrides the OS store. Keep the passphrase: without it the
 sealed files cannot be read, and a wrong one is an error, not an empty session. Keep `key-salt.json`
 too: if it goes missing while passphrase-sealed files exist, api-anything refuses to make a new one
-and says to restore it. To start over, run `api-anything logout <site>` for each site, delete the
-files in `captures/` and `snapshots/`, and log in again.
+and says to restore it. To start over, run `api-anything logout <site>` for each site, delete
+`results.json` and the files in `captures/` and `snapshots/`, and log in again.
 
 A sealed file starts with the line `#api-anything-sealed`. api-anything 0.3.2 and earlier refuse such
 a file as corrupt instead of reading it as an empty session, so going back to an older version does
@@ -480,7 +524,8 @@ not overwrite your sealed sessions (it cannot use them either).
 On a machine with no key store at all, a home that has never sealed a file keeps 0600 plaintext JSON
 as before: the CLI says so once on stderr, and `status` lists a `plaintext` problem for each such
 session. Set `API_ANYTHING_PLAINTEXT=1` if that is your choice, to silence both. Any other key problem
-is an error and nothing is written in plaintext: a locked or failing key store, any error with
+is an error and nothing is written in plaintext: a locked or failing key store (on Linux, a session
+bus that is set but refuses the connection counts as failing, not missing), any error with
 `API_ANYTHING_KEY` set, or a missing key store in a home that has sealed files. The error's `next`
 says what to fix; the next command asks the key store again. Files written before sealing still
 read, and are sealed in place the first time a key is available; one that cannot be sealed yet (busy
@@ -594,12 +639,14 @@ fragments, then `JSON.parse`; do not append the initial shortened preview. Offse
 characters. Restart at offset 0 when changing fields in that mode.
 
 The full extracted answer, before the call's view, is private local user data. At most 20 cut
-answers, and at most 16 MiB of them together (an answer over that alone is not kept, and its cut
-answer says so), are kept in `API_ANYTHING_HOME/results.json` (default `~/.api-anything`), with 0600
-permissions in a 0700 directory, for 15 minutes without renewal. Expired records are removed
+answers, in a file of at most 16 MiB (about 12 MiB of answers when sealed; an answer over that alone is
+not kept, and its cut answer says so), are kept in `API_ANYTHING_HOME/results.json` (default `~/.api-anything`), with 0600
+permissions in a 0700 directory and sealed like the session when the home seals, for 15 minutes without renewal. Expired records are removed
 on the next successful call or result access; an expired or evicted id fails locally, never
 reruns the call. Answers do not enter specs, logs, or reports. If retention fails, the cut
-answer says it is unavailable instead of returning a continuation.
+answer says it is unavailable instead of returning a continuation. A `results.json` that cannot be
+opened (sealed with a key you have since changed, or damaged) is treated as empty and replaced, so
+its older ids are gone and new answers are kept again.
 
 ## MCP server
 
@@ -609,7 +656,7 @@ answer says it is unavailable instead of returning a continuation.
 |---|---|---|
 | `list_sites` | the sites, with how many operations each has | read-only |
 | `list_operations` | a site's operations: args (`inputSchema`), output shape/type hints (`output`), field names (`returns`), operation `links`, paging and readback, and the site's notes; optional `prepare` builds a linked call without executing it | read-only |
-| `call_operation` | call a read; a write op is refused and nothing is sent | read-only, idempotent |
+| `call_operation` | call a read; a write op is refused and nothing is sent; optional `maxTier` 1..3, as the CLI's `--max-tier` | read-only, idempotent |
 | `call_batch` | up to 20 read items, optional `concurrency` 1..4; `{ok, results}` in input order, writes rejected | read-only, idempotent |
 | `call_write_operation` | call a write, with `again` and `idempotencyKey`; only with `--allow-writes` | destructive, not idempotent |
 | `get_job` | wait up to 25 s for a pending call's result | read-only |
@@ -625,6 +672,9 @@ answer says it is unavailable instead of returning a continuation.
   call while it runs joins it, so a second `login` for a site whose window is open returns that
   job. Jobs end when the server does; a finished one is kept 15 minutes. A sign-in window nobody
   closes is closed after 10 minutes.
+- `login` asks and opens only a known site's own address or an https page on a public host, as
+  `learn_site` loads only such a page: text a page returned may be steering the agent. A page on
+  this machine or the local network is opened by you, in a terminal: `api-anything login <url> --window`.
 - `call_batch` uses the same jobs mechanism: an identical running batch joins its job, and
   `get_job` returns `{ok, results}` when it finishes. A failed item's retry hint names
   `call_operation` for that item, never the entire batch. Each item's data uses the same compact
@@ -768,9 +818,16 @@ Calls run on your machine, your network and your sessions. The catalog stores sp
 reports; it never proxies your calls. Its only request to a site is the "try it" endpoint for a few
 public operations ([REGISTRY.md](REGISTRY.md)), which a visitor runs from the catalog's page.
 
-Whether sharing is on or off, a search goes to the catalog: the words, domain or URL your agent passes
-to `find_sites`, and the name of a shared site it calls before this machine has it. The catalog keeps
-no search words. Local-only mode (`api-anything setup --local-only`, or `API_ANYTHING_LOCAL_ONLY=1`)
+Whether sharing is on or off, a search goes to the catalog: the words your agent passes to
+`find_sites`, and the name of a shared site it calls before this machine has it. Only plain words
+(letters and digits, a hyphen or an apostrophe inside) go as typed. Anything else in a search is read as
+an address: one on a public domain goes as its registrable domain only, with no path, query, user name
+or token, and the rest is not sent at all: an IP address, `localhost:3000`, an internal name such as
+`jira.corp.internal`, a file path, and also a dotted word that is no public domain, such as `node.js`.
+The answer's `notSent` says when that happened. A single word is sent even when it is a host's name
+on your network (`intranet`), since nothing tells it from a word, and an internal name under a real
+public suffix (`db.prod`, `wiki.dev`) goes as that domain. This machine's own specs are still searched
+with the whole query. The catalog keeps no search words. Local-only mode (`api-anything setup --local-only`, or `API_ANYTHING_LOCAL_ONLY=1`)
 stops every registry request, searches included; searches then cover this machine only and say so.
 With sharing on:
 
@@ -800,6 +857,13 @@ shared or reported, and the catalog still works for reads. [How the catalog work
   may be yours, such as an email or an account id. Nothing is sent until `--yes`.
 - It refuses a spec holding a live cookie or session value, a provider API key, an op whose recorded
   checks fail, and an op marked `unproven`. The catalog runs the same rules again on every upload.
+- The scan is partial: a short, numeric or plain-looking credential can get past it. `--strict-scan`
+  on `export` or `publish` also warns of those leaves (a copy of a live value under 6 characters, a
+  number or too-plain text under a credential-like name, text beside a param there), naming the
+  place and a length, never the value. It refuses nothing; with `publish --yes` each op's outcome
+  carries its reports as `borderline`. It cannot see a credential split across leaves or behind more
+  than three layers of encoding. The rules: [DESIGN.md](DESIGN.md), "It does not prove a spec holds
+  no credential".
 - A param can declare an `enum`, a `min` or a `max`. A call outside them is `input`, and nothing is sent.
 - A pulled spec is someone else's. A session value goes only back to the host it came from, an
   unconfirmed candidate runs with none of your cookies, and its writes still need `--allow-writes`.
@@ -812,6 +876,7 @@ api-anything pull goodreads             # checked against the shared rules first
 api-anything check hn-demo links domain=arxiv.org --expect result  # confirmed on the site
 api-anything verify hn-demo                                         # pass, fail or inconclusive
 api-anything publish hn-demo                                        # preview only
+api-anything publish hn-demo --strict-scan                          # and warn of borderline values
 api-anything publish hn-demo --yes                                  # upload, signed by this install
 ```
 
@@ -844,7 +909,11 @@ In short:
 - It knows only the operations someone taught it, not every feature of every site.
 - `learn_site` learns from one page load per value, from a URL template. A site whose data appears
   only after clicks or typing, or only on in-app navigation, needs the CLI's `capture` and `add`
-  with `--steps` or `--soft-from`. It learns reads only.
+  with `--steps` or `--soft-from`. It learns reads only. Over MCP it loads only https pages on
+  public hosts and learns only requests to such addresses, and an operation it saved goes only to
+  them afterwards, redirects included; a page on this machine or the local network is learned by
+  you, with `api-anything learn` or `add`. It saves into a site only when the page is on that
+  site's domain, and replaces an operation only by learning its own page again.
 - A shared operation is someone else's work. Candidates are served marked as such until other
   installs confirm them, and an operation that worked for others can still fail for you (a
   different region, a block on your network).

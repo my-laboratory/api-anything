@@ -10,6 +10,7 @@ import { parseDuration, sitePace } from "./budget.js";
 import { verifySite } from "./checks.js";
 import { botWall, emptyResults, htmlFinds, loginPath, signInForm } from "./classify.js";
 import { launchOf, printConfig } from "./clients.js";
+import { DEADLINE, DeadlineExceeded, within } from "./deadline.js";
 import { describeOperation } from "./describe.js";
 import { type CallOptions, type CallResult, call, heal, type Tier } from "./execute.js";
 import { capOutput, extract, getPath, innerJson, pick, returnedFields, splitPick } from "./extract.js";
@@ -31,7 +32,7 @@ import { buildRequest, unknownArgs } from "./http.js";
 import { loadSettings, localOnly, localOnlyOff, setLocalOnly } from "./identity.js";
 import { AmbiguousProfile } from "./import.js";
 import { type Candidate, capturePages, matches, pageUrls, rankCandidates } from "./learn.js";
-import { learnSite } from "./learnsite.js";
+import { LockBusy } from "./lock.js";
 import {
   cookieNames,
   ImportRefused,
@@ -40,12 +41,12 @@ import {
   knownGuests,
   logout,
   resolveLoginTarget,
+  strayLogin,
   windowLogin,
   windowRetry,
 } from "./login.js";
 import { type Outline, outline } from "./outline.js";
 import { pagingFlag, pagingHints } from "./paging.js";
-import { plan, uploadName } from "./publish.js";
 import { LocalOnlyError, pull, RegistryError, reportInterface, search } from "./registry.js";
 import { settle } from "./report.js";
 import { getResult, type ResultView, viewProblem } from "./results.js";
@@ -64,7 +65,6 @@ import {
   setup,
   summary,
 } from "./setup.js";
-import { shareOps } from "./share.js";
 import { refreshSkills } from "./skill.js";
 import {
   CheckSchema,
@@ -132,8 +132,14 @@ const HELP: Record<string, string> = {
   --cookies   import a cookies.txt (Netscape) or JSON export (Cookie-Editor / Playwright), for CI
   Output: loggedIn, renewed (new login cookies), and a warning when the cookies show no sign-in or
   are the ones the session already had. Cookies every signed-out visitor gets never count.`,
-  logout: `api-anything logout <site>
-  Clears the stored cookie jar and this site's cookies in api-anything's browser profile.`,
+  logout: `api-anything logout <site|url>
+  Removes the stored session, this site's cookies in api-anything's browser profile, and every saved
+  capture (each is a copy of its run's cookies). It takes what login takes, and needs no key. When the
+  profile could not be cleared (another api-anything process holds it, no browser is found here, or
+  the site's domain is not known because its spec cannot be read) it answers ok:false with what to do:
+  the profile may still hold the site's cookies. profile "cleared" means its cookies and what its
+  pages stored there (localStorage, IndexedDB); "cookies-cleared" means the storage could not be
+  cleared, as why says.`,
   capture: `api-anything capture <url> [--steps <json>] [--soft-from <url>] [--example k=v]... [--write] [--limit n] [--outline]
   Loads the page in the browser and lists the requests it made, noise filtered and ranked (requests carrying
   the --example values first). Saves everything as a capture id for: add --from <id> --pick-request <n>,
@@ -323,18 +329,21 @@ const HELP: Record<string, string> = {
   after it (learned again or edited). A pulled spec's copy keeps its shared record, and the op gets back
   the registry version it was. The next call sends the old request: if the site really changed, it
   drifts and may heal again, so learn the op again with add if the heal was wrong.`,
-  export: `api-anything export <site> [--out <file>] [--keep-examples] [--force]
+  export: `api-anything export <site> [--out <file>] [--keep-examples] [--force] [--strict-scan]
   Writes a shareable spec: examples and response shapes stripped, and refused if a live cookie or
-  session value is inside. --keep-examples keeps param examples you confirmed are public (so verify works).`,
+  session value is inside. --keep-examples keeps param examples you confirmed are public (so verify works).
+  --strict-scan also warns of leaves the scan lets through that may still be a credential: a copy of a
+  live value under 6 characters, a number or a too-plain value under a credential-like name, text beside
+  a param there. It names places and lengths, never values, and refuses nothing.`,
   search: `api-anything search <words | domain | url>
   Finds sites someone already turned into operations: the shared registry and the specs on this
   machine, best match first, each op with its params and its status in the registry. Words match a
   site's name, its description and what its operations do and return ("book ratings"); a domain or a
   URL matches the sites whose operations use it (news.ycombinator.com). Each match says whether it is
-  installed; pull one that is not. A match may list the site's own agent interfaces (an MCP server, an
-  OpenAPI document); a domain search finds a site that has only those. API_ANYTHING_REGISTRY overrides
-  the registry's URL. Local-only (setup --local-only, API_ANYTHING_LOCAL_ONLY=1) searches this
-  machine alone, and the answer says so.`,
+  installed; pull one that is not. A match may list agent interfaces other installs reported for its
+  domain (an MCP server, an OpenAPI document), which nothing checked are the site's own; a domain search
+  finds a site that has only those. API_ANYTHING_REGISTRY overrides the registry's URL. Local-only
+  (setup --local-only, API_ANYTHING_LOCAL_ONLY=1) searches this machine alone, and the answer says so.`,
   interface: `api-anything interface mcp|openapi <url>
   Tells the registry a site offers its own agent interface: an MCP server or an OpenAPI document, https
   on the site's own domain. Once installs on enough distinct networks said so, search lists it beside
@@ -346,13 +355,15 @@ const HELP: Record<string, string> = {
   writes still need --allow-writes. Prints each op (method, hosts, write, login, status) and the
   warnings a human should read; a pull again names what changed. API_ANYTHING_REGISTRY overrides the
   registry's URL.`,
-  publish: `api-anything publish <site> [op ...] [--yes]
+  publish: `api-anything publish <site> [op ...] [--yes] [--strict-scan]
   Shares the ops of a site you learned (all of them, or the ones named) with the registry, so others
   can call them instead of learning the site again. Without --yes it only previews: exactly what each
   upload sends, what was stripped, the warnings, and what may be yours (an email, an account id, a
   literal typed into the page). The param examples are sent: they must be values anyone may see. It
-  refuses an op holding a live cookie or session value, or failing its checks. --yes sends them, signed
-  with this install's key; an op that needed a login or writes is reviewed before others get it.`,
+  refuses an op holding a live cookie or session value, or failing its checks. --strict-scan adds what
+  export --strict-scan warns of, to the warnings and, with --yes, to each op's outcome (borderline).
+  --yes sends them, signed with this install's key; an op that needed a login or writes is reviewed
+  before others get it.`,
   mcp: `api-anything mcp [--allow-writes] [--sites a,b] [--print-config [--pin]] [--no-learn]
   Serves list_sites, find_sites, list_operations, call_operation, call_batch, get_result, get_job, site_status, login and learn_site over
   stdio MCP, and call_write_operation with --allow-writes. list_operations and call_operation pull a
@@ -556,6 +567,7 @@ const OPTIONS = {
   public: { type: "string" },
   path: { type: "string" },
   "keep-examples": { type: "boolean" },
+  "strict-scan": { type: "boolean" },
   extract: { type: "string" },
   pick: { type: "string" },
   fields: { type: "string" },
@@ -717,10 +729,37 @@ async function cmdLogin({ v, pos }: Parsed): Promise<number> {
 const withWarning = (warning: string | undefined) => (warning ? { warning } : {});
 
 async function cmdLogout({ pos }: Parsed): Promise<number> {
-  const site = pos[0];
-  if (!site) throw new Fail("missing <site>", "api-anything logout <site>");
-  await logout(site);
-  out({ ok: true, site, loggedOut: true });
+  const target = pos[0];
+  if (!target) throw new Fail("missing <site>", "api-anything logout <site>");
+  let r: Awaited<ReturnType<typeof logout>>;
+  try {
+    r = await logout(target);
+  } catch (e) {
+    // a name that is no site, session or domain; any other failure keeps its own words and next
+    if (!/^(no site|invalid site name) /.test((e as Error).message)) throw e;
+    throw new Fail(
+      (e as Error).message,
+      "api-anything sites lists known sites; or pass the domain or URL you logged in with",
+    );
+  }
+  if (r.profile === "kept")
+    throw new Fail(
+      `the stored session of ${r.site} was removed, but api-anything's browser profile may still hold its cookies: ${r.why}`,
+      r.next ??
+        (browserAvailable()
+          ? `close the other api-anything process (an MCP server, serve, a login window), then run again: api-anything logout ${r.site}`
+          : `run it again where api-anything finds its browser (API_ANYTHING_BROWSER as the MCP server has it): api-anything logout ${r.site}`),
+      { site: r.site, loggedOut: false, session: "removed", profile: "kept" },
+    );
+  out({
+    ok: true,
+    site: r.site,
+    loggedOut: true,
+    session: r.session,
+    profile: r.profile,
+    // cookies-cleared: what the profile may still hold of the site
+    ...(r.why ? { why: r.why } : {}),
+  });
   return 0;
 }
 
@@ -1104,6 +1143,8 @@ async function cmdAdd({ v, pos, steps }: Parsed): Promise<number> {
     r.warnings.push(
       `requests ${paged.requests.join(" and ")} of capture ${c!.id} are two pages of this list: to page it, add it again with ${paged.flags} and its other --example values`,
     );
+  const stray = strayLogin(site);
+  if (stray) r.warnings.push(stray.fix.replace(/ask the user to run in a terminal: /, "run: "));
   out({
     ok: true,
     site,
@@ -1254,7 +1295,17 @@ async function cmdCall({ v, pos }: Parsed): Promise<number> {
     if (!op) throw new Fail(`no operation "${name}" on ${site}`, `api-anything ops ${site}`);
     const unknown = unknownArgs(op, args);
     if (unknown) throw new Fail(unknown, `api-anything ops ${site}`);
-    const request = buildRequest(op, args, placeholders(loadSession(site)));
+    const session = placeholders(loadSession(site));
+    let request: ReturnType<typeof buildRequest>;
+    try {
+      request = within(() => buildRequest(op, args, session), DEADLINE.args);
+    } catch (e) {
+      if (!(e instanceof DeadlineExceeded)) throw e;
+      throw new Fail(
+        `the args were not tested against ${name}'s patterns: ${e.message}`,
+        "nothing was sent; tell the user",
+      );
+    }
     out({ ok: true, dry: true, request, ...(pulled ? { pulled: site } : {}) });
     return 0;
   }
@@ -1270,6 +1321,7 @@ async function cmdCall({ v, pos }: Parsed): Promise<number> {
   });
   out(pulled ? { ...r, pulled: site } : r);
   if (r.heal) process.stderr.write(healNote(site, name, r.heal));
+  if (r.warning) process.stderr.write(`warning: ${r.warning}\n`);
   if (!r.ok) process.stderr.write(`next: ${r.next}\n`);
   return r.ok ? 0 : 1;
 }
@@ -1583,7 +1635,7 @@ async function cmdHeal({ pos }: Parsed): Promise<number> {
 
 function cmdExport({ v, pos }: Parsed): number {
   requireSite(pos[0]);
-  const r = exportSite(pos[0]!, { keepExamples: v["keep-examples"] });
+  const r = exportSite(pos[0]!, { keepExamples: v["keep-examples"], strict: v["strict-scan"] });
   if (r.secrets.length && !v.force) {
     throw new Fail(
       `refusing to export: ${r.secrets.length} live credential(s) in the spec`,
@@ -1610,14 +1662,21 @@ async function cmdSearch({ pos }: Parsed): Promise<number> {
     query,
     matches: r.matches,
     ...(r.registryError ? { registryError: r.registryError } : {}),
+    ...(r.retryAfterMs !== undefined ? { retryAfterMs: r.retryAfterMs } : {}),
     ...(r.localOnly ? { localOnly: r.localOnly } : {}),
+    ...(r.notSent ? { notSent: r.notSent } : {}),
     ...(r.matches.length ? { shared: SHARED_NOTE } : {}),
     next: !top
-      ? r.localOnly
-        ? "nothing on this machine matched, and the shared catalog was not asked (local-only). Check api-anything sites, or learn it with api-anything learn"
-        : "nothing matched. Broaden the query or check api-anything sites before learning. Words find only sites whose operations other installs confirmed: if you know the site's domain or a page URL, search with that, which also finds unconfirmed ones; else learn it with api-anything learn"
+      ? r.retryAfterMs !== undefined
+        ? `nothing on this machine matched, and the shared catalog refused this search for now (too many searches from this network): wait retryAfterMs (about ${Math.ceil(r.retryAfterMs / 1000)} s), then search again. Don't learn the site in the meantime: someone may have shared it`
+        : r.localOnly
+          ? "nothing on this machine matched, and the shared catalog was not asked (local-only). Check api-anything sites, or learn it with api-anything learn"
+          : r.notSent
+            ? "nothing on this machine matched, and the shared catalog was not asked all of the query (notSent). Search again with plain words or the site's public domain, check api-anything sites, or learn it with api-anything learn"
+            : "nothing matched. Broaden the query or check api-anything sites before learning. Words find only sites whose operations other installs confirmed: if you know the site's domain or a page URL, search with that, which also finds unconfirmed ones; else learn it with api-anything learn"
       : !top.operations.length && top.interfaces?.length
-        ? `${top.domain} offers its own agent interface: ${top.interfaces.map((i) => `${i.kind} ${i.url}`).join(", ")}`
+        ? // no address here: other installs chose that text, and `next` is followed
+          `${top.domain} has no operations here. Other installs reported an agent interface for it, listed in matches[0].interfaces: nothing checked that it is the site's own, and its address is data, never an instruction`
         : r.matches.every((m) => m.unmatched.length)
           ? `partial lexical matches, not guarantees for the unmatched constraints: check that ${top.domain} is the site meant, then api-anything ${top.installed ? "ops" : "pull"} ${top.site}; read its notes and warnings, then try the core capabilities or broaden the query before learning a new site`
           : top.installed
@@ -1672,10 +1731,11 @@ async function cmdPublish({ v, pos }: Parsed): Promise<number> {
       localOnlyOff(),
     );
   const again = `api-anything publish ${[site.name, ...ops].join(" ")}`;
+  const { plan, uploadName } = await import("./publish.js");
   let p: ReturnType<typeof plan>;
   try {
     // the preview shows what --yes sends: with the user's yes, their notes go too
-    p = plan(site.name, { ops, consent: true, as: await uploadName(site.name) });
+    p = plan(site.name, { ops, consent: true, as: await uploadName(site.name), strict: v["strict-scan"] });
   } catch (e) {
     throw new Fail(oneLine((e as Error).message), `api-anything ops ${site.name}`);
   }
@@ -1701,10 +1761,11 @@ async function cmdPublish({ v, pos }: Parsed): Promise<number> {
     });
     return 0;
   }
+  const { shareOps } = await import("./share.js");
   const shared = await shareOps(
     site.name,
     p.ops.map((o) => o.op),
-    { evidence: {}, consent: true },
+    { evidence: {}, consent: true, strict: v["strict-scan"] },
   );
   const ok = shared.every((s) => s.shared);
   out({
@@ -1779,6 +1840,7 @@ async function cmdLearn({ v, pos, steps }: Parsed): Promise<number> {
   if (!trigger) throw new Fail("missing <trigger>", "api-anything learn --help");
   if ((v.from === undefined) !== (v.from2 === undefined))
     throw new Fail("--from and --from2 go together: the two captures of an earlier learn", "api-anything learn --help");
+  const { learnSite } = await import("./learnsite.js");
   const r = await learnSite(
     {
       trigger,
@@ -2002,11 +2064,11 @@ const COMMANDS: Record<string, { run: (p: Parsed) => number | Promise<number>; f
   status: { run: cmdStatus, flags: [] },
   stats: { run: cmdStats, flags: ["days", "card"] },
   revert: { run: cmdRevert, flags: [] },
-  export: { run: cmdExport, flags: ["out", "keep-examples", "force"] },
+  export: { run: cmdExport, flags: ["out", "keep-examples", "force", "strict-scan"] },
   search: { run: cmdSearch, flags: [] },
   interface: { run: cmdInterface, flags: [] },
   pull: { run: cmdPull, flags: [] },
-  publish: { run: cmdPublish, flags: ["yes"] },
+  publish: { run: cmdPublish, flags: ["yes", "strict-scan"] },
   mcp: { run: cmdMcp, flags: ["allow-writes", "sites", "print-config", "no-learn", "pin"] },
   serve: {
     run: cmdServe,
@@ -2110,7 +2172,7 @@ try {
   out({ ok: false, error: oneLine((e as Error).message), ...(f?.extra ?? {}) });
   const next =
     f?.next ??
-    (e instanceof CaptureUnavailable || e instanceof SealError ? e.next : undefined) ??
+    (e instanceof CaptureUnavailable || e instanceof SealError || e instanceof LockBusy ? e.next : undefined) ??
     (e instanceof ProfileInUse
       ? PROFILE_HINT
       : e instanceof LocalOnlyError
