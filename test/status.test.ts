@@ -267,6 +267,20 @@ test("the trust level from a week of heals, verifies and calls; the site carries
   assert.equal(level("follow"), "stable", "a current pass stands as evidence of it");
 });
 
+test("two heals make an op fragile shown by its lastHeal, with no problem of its own", () => {
+  saveDemo("https://demo.example.com");
+  const now = Date.now();
+  appendHeal({ site: "demo", op: "get", strategy: "rescan", diff: "query:v 1 -> 2" }, now - 3 * DAY);
+  appendHeal({ site: "demo", op: "get", strategy: "rescan", diff: "query:v 2 -> 3" }, now - DAY);
+  const s = status("demo", now);
+  const entry = s.sites[0]!.ops.find((o) => o.op === "get")!;
+  assert.equal(entry.stability, "fragile");
+  // the evidence is shown: the op carries its last heal
+  assert.equal(entry.lastHeal?.strategy, "rescan");
+  // and the level adds no problem: every other fragile state brings its own, the two heals do not
+  assert.deepEqual(s.problems, []);
+});
+
 test("the trust level: a held escalation is healed; past the week's window, unverified again", () => {
   saveDemo("https://demo.example.com");
   const now = Date.now();

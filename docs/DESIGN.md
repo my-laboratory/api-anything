@@ -1120,12 +1120,13 @@ and this one answers a person, not a task.
 cool-downs, stale marks and remembered tiers, the heal log, verify's record and the write ledger
 (counts by status only, never a digest or args). It sends nothing. Per op it gives each source's
 latest and the calls of the last 24 h and 7 days: count, ok rate, tier mix, heals and median ms.
-Per op it also names a trust level from the same week — `unverified` (no call, write or current
-verify in it), `stable`, `healed` (a heal in it, or still running above the op's own tier) and
-`fragile` (stale, degraded, its last call failed, a current verify fails, or two heals in it; a
-revert takes a heal back and counts for neither) — and the site carries the worst of its ops',
-all unverified answering unverified. A level is a read for the caller, never a new problem: every
-broken state it names already brings its own. An op is `degraded` when its last 24 h ran mostly at a higher tier than the 6 days before, or with
+Per op it also names a trust level from the same week — `unverified` (no call or current verify in
+it, and no write in the day the ledger keeps), `stable`, `healed` (a heal in it, or still running
+above the op's own tier) and `fragile` (stale, degraded, its last call failed, a current verify
+fails, or two heals in it; a revert takes a heal back and counts for neither) — and the site
+carries the worst of its ops', all unverified answering unverified. A level is a read for the
+caller, never a new problem: a broken state brings its own problem, except the two heals, which
+the op's `lastHeal` and the week's count already show. An op is `degraded` when its last 24 h ran mostly at a higher tier than the 6 days before, or with
 an ok rate 20 points lower (3 calls in each window at least: fewer say nothing). Each problem
 carries `next`, phrased as a call's is. A read remembered above its own `minTier` is called once
 with `--max-tier` at that tier. That needs no new mechanism: an answer at the op's own tier already

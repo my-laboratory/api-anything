@@ -41,9 +41,10 @@ export interface Window {
 
 /**
  * The trust level a caller can give an op from this machine's records of the last week:
- * unverified (no call, write or verify in them), stable, healed (a heal in the week, or still
- * running above the op's own tier), fragile (broken as of now: stale, degraded, the last call
- * failed, a current verify fails, or two heals in the week).
+ * unverified (no call or current passing verify in them, and no write in the day the ledger
+ * keeps), stable, healed (a heal in the week, or still running above the op's own tier), fragile
+ * (broken as of now: stale, degraded, the last call failed, a current verify fails, or two heals
+ * in the week).
  */
 export type Stability = "unverified" | "stable" | "healed" | "fragile";
 
@@ -143,7 +144,7 @@ function degradation(
 
 /** The trust level from the op's week; the broken signals win, then the repaired ones. */
 export function stabilityOf(a: {
-  /** a call or a ledger write tried it in the last week */
+  /** a call in the week, or a write in the day the ledger keeps, tried it */
   exercised: boolean;
   stale: boolean;
   degraded: boolean;
